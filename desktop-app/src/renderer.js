@@ -51,6 +51,7 @@ if (view === 'pet') {
   const urlField = byId('url');
   const tokenField = byId('token');
   const status = byId('settings-status');
+  const voice = window.createPetVoice({ bridge, button: byId('hold-to-talk'), prompt, status: byId('voice-status') });
   const eventTime = new Intl.DateTimeFormat('zh-CN', { timeStyle: 'medium', hourCycle: 'h23' });
   const rows = new Map();
   let latest;
@@ -59,6 +60,8 @@ if (view === 'pet') {
   let previousConnection;
   let saving = false;
   let capturing = false;
+  let previousLiveEvents = '';
+  let lastAppId;
 
   function selectTab(name) {
     for (const tab of tabs) {
@@ -148,6 +151,15 @@ if (view === 'pet') {
       urlField.value = connection.url;
     }
     tokenField.placeholder = connection.hasToken ? '已保存 · 留空沿用' : '填写服务端令牌';
+    const { gaming, narration, liveReply } = state.preferences;
+    byId('pref-gaming').checked = gaming;
+    byId('pref-narration').checked = narration;
+    byId('pref-narration').disabled = !state.speech.tts;
+    byId('pref-live-reply').checked = liveReply;
+    voice.setAvailable(state.speech.asr && !gaming);
+    byId('speech-model-status').textContent = state.speech.asr && state.speech.tts ? '已就绪，音频在本机处理。' :
+      '缺少离线语音模型。源码运行时可执行 npm run models 安装。';
+    renderLive(state.live);
     renderMessages(state);
     const eventKey = JSON.stringify(state.events);
     if (eventKey !== previousEvents) {
@@ -164,6 +176,47 @@ if (view === 'pet') {
         return row;
       }));
     }
+  }
+
+  function renderLive(live) {
+    const connected = ['connecting', 'live', 'reconnecting'].includes(live.phase);
+    byId('live-status').textContent = live.message;
+    byId('live-connect').disabled = connected;
+    byId('live-resume').hidden = !live.saved || connected;
+    byId('live-disconnect').hidden = !connected;
+    if (lastAppId !== live.appId) {
+      lastAppId = live.appId;
+      byId('live-app-id').value = live.appId;
+    }
+    byId('overlay-start').hidden = Boolean(live.overlayUrl);
+    byId('overlay-stop').hidden = !live.overlayUrl;
+    byId('overlay-copy').hidden = !live.overlayUrl;
+    byId('overlay-url').hidden = !live.overlayUrl;
+    byId('overlay-url').value = live.overlayUrl;
+    const key = JSON.stringify(live.events);
+    if (key !== previousLiveEvents) {
+      previousLiveEvents = key;
+      byId('live-events').replaceChildren(...live.events.map(event => {
+        const row = document.createElement('li');
+        const kind = document.createElement('time');
+        const text = document.createElement('span');
+        kind.textContent = event.label;
+        text.textContent = `${event.name} ${event.text}`;
+        row.append(kind, text);
+        return row;
+      }));
+    }
+  }
+
+  async function liveAction(action, failureOnly = false) {
+    const note = byId('live-note');
+    note.textContent = '';
+    try {
+      const result = await action();
+      if (!result.ok) note.textContent = result.message;
+      else if (!failureOnly) note.textContent = '设置已更新。';
+      return result.ok;
+    } catch { note.textContent = '操作失败，请重试。'; return false; }
   }
 
   function receive(state) {
@@ -224,6 +277,42 @@ if (view === 'pet') {
     void save({ url: urlField.value, token: tokenField.value });
   });
   byId('demo').addEventListener('click', () => { void save({ url: '', token: '' }); });
+  byId('connection-test').addEventListener('click', async event => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    status.textContent = '正在测试连接…';
+    try {
+      const result = await bridge.checkConnection({ url: urlField.value, token: tokenField.value });
+      status.textContent = result.ok ? `连接可用 · ${result.model}` : result.message;
+    } finally { button.disabled = false; }
+  });
+  for (const [id, field] of [['pref-gaming', 'gaming'], ['pref-narration', 'narration'], ['pref-live-reply', 'liveReply']]) {
+    byId(id).addEventListener('change', async event => {
+      const checkbox = event.currentTarget;
+      const desired = checkbox.checked;
+      const result = await bridge.preferences({ [field]: desired });
+      if (!result.ok) {
+        checkbox.checked = !desired;
+        byId(field === 'liveReply' ? 'live-note' : 'settings-status').textContent = result.message;
+      }
+    });
+  }
+  byId('live-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const fields = { appId: byId('live-app-id').value, key: byId('live-key').value,
+      secret: byId('live-secret').value, code: byId('live-code').value };
+    if (await liveAction(() => bridge.liveStart(fields), true)) {
+      for (const id of ['live-key', 'live-secret', 'live-code']) byId(id).value = '';
+    }
+  });
+  byId('live-resume').addEventListener('click', () => { void liveAction(() => bridge.liveStart(), true); });
+  byId('live-disconnect').addEventListener('click', () => { void liveAction(() => bridge.liveStop(), true); });
+  byId('overlay-start').addEventListener('click', () => { void liveAction(() => bridge.overlayStart(), true); });
+  byId('overlay-stop').addEventListener('click', () => { void liveAction(() => bridge.overlayStop(), true); });
+  byId('overlay-copy').addEventListener('click', async () => {
+    await bridge.overlayCopy();
+    byId('live-note').textContent = '已复制，可粘贴到 OBS 浏览器源。';
+  });
   document.addEventListener('keydown', event => {
     if (event.key === 'Escape') void bridge.close();
   });

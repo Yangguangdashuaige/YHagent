@@ -42,6 +42,22 @@ export function normalizeEndpoint(value) {
   return url.toString();
 }
 
+export async function checkYHagent({ url, token }, request = fetch) {
+  const response = await request(normalizeEndpoint(url) + '/models', {
+    redirect: 'error',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error(response.status === 401 ? '连接令牌无效。' : `模型接口返回 HTTP ${response.status}。`);
+  }
+  const data = await response.json();
+  const first = data?.data?.find?.(item => typeof item?.id === 'string' && item.id);
+  if (!first) throw new Error('服务没有返回可用的模型。');
+  return first.id;
+}
+
 export function connectYHagent({ url, token, model = 'yhagent' }, request = fetch) {
   const endpoint = normalizeEndpoint(url) + '/chat/completions';
   return async ({ text, image, history, context, signal, onText, onTool }) => {

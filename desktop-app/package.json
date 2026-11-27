@@ -2,13 +2,49 @@
   "name": "yhagent-desktop",
   "version": "0.1.0",
   "private": true,
+  "author": "YHagent",
   "description": "小小轩独立桌面客户端",
   "main": "src/main.mjs",
   "scripts": {
     "start": "electron .",
-    "test": "node --test"
+    "test": "node --test",
+    "models": "node scripts/fetch-models.mjs",
+    "dist:win": "npm run models && install-electron && electron-builder --win nsis --x64 --publish never"
+  },
+  "build": {
+    "appId": "org.yhagent.xiaoxiaoxuan",
+    "productName": "小小轩",
+    "artifactName": "Xiaoxiaoxuan-${version}-${arch}-Setup.${ext}",
+    "asar": false,
+    "npmRebuild": false,
+    "electronDist": "node_modules/electron/dist",
+    "files": ["src/**/*", "package.json"],
+    "extraResources": [
+      {
+        "from": ".models",
+        "to": "speech-models",
+        "filter": ["asr/model.int8.onnx", "asr/tokens.txt", "tts/**/*", "!**/*.partial"]
+      },
+      { "from": "licenses/SenseVoice.txt", "to": "speech-models/asr/LICENSE" }
+    ],
+    "win": {
+      "target": "nsis",
+      "signAndEditExecutable": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "runAfterFinish": false
+    }
   },
   "devDependencies": {
-    "electron": "45.5.0"
+    "electron": "45.5.0",
+    "electron-builder": "26.18.1"
+  },
+  "dependencies": {
+    "sherpa-onnx-node": "2.0.3"
   }
 }

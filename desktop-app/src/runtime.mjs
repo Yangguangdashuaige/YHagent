@@ -9,14 +9,37 @@ export class PetRuntime {
   #touchTimer;
   #touches = 0;
   #queuedTouches = 0;
+  #liveNotes = [];
   #sequence = 0;
   #messages = [];
   #events = [];
   #history = [];
 
-  constructor(adapter, notify) {
+  constructor(adapter, notify, saved = {}) {
     this.#adapter = adapter;
     this.#notify = notify;
+    this.#messages = restoredRows(saved.messages, row => {
+      if (!Number.isSafeInteger(row.id) || !['user', 'assistant'].includes(row.role) || typeof row.text !== 'string') return null;
+      const result = { id: row.id, role: row.role, text: row.text.slice(0, 16000) };
+      if (row.role === 'assistant') {
+        result.status = ['done', 'error'].includes(row.status) ? row.status : 'cancelled';
+        if (typeof row.details === 'string') result.details = row.details.slice(0, 16000);
+        if (row.status === 'error' && typeof row.error === 'string') result.error = row.error.slice(0, 300);
+        if (result.status === 'done' && Array.isArray(row.options)) {
+          result.options = row.options.filter(option => typeof option === 'string').slice(0, 3).map(option => option.slice(0, 80));
+        }
+      }
+      return result;
+    }, MAX_MESSAGES);
+    this.#sequence = Math.max(0, ...this.#messages.map(row => Math.abs(row.id)));
+    this.#events = restoredRows(saved.events, event => {
+      if (typeof event.text !== 'string' || typeof event.kind !== 'string' ||
+          !Number.isFinite(event.time) || event.time < 0 || event.time > Date.now() + 60_000) return null;
+      return { time: event.time, text: event.text.slice(0, 300), kind: event.kind.slice(0, 20) };
+    }, MAX_EVENTS, true);
+    this.#history = restoredRows(saved.history, item =>
+      ['user', 'assistant'].includes(item.role) && typeof item.content === 'string' ?
+        { role: item.role, content: item.content.slice(0, 16000) } : null, 16);
   }
 
   snapshot() {
@@ -25,6 +48,11 @@ export class PetRuntime {
       messages: this.#messages,
       events: this.#events,
     });
+  }
+
+  archive() {
+    const { messages, events } = this.snapshot();
+    return { messages, events, history: this.#history };
   }
 
   submit(value, image) {
@@ -52,6 +80,18 @@ export class PetRuntime {
     }, TOUCH_WINDOW_MS);
   }
 
+  observeLive({ name, text }) {
+    const content = `观众「${name}」在直播间说：${text}`;
+    if (this.#active) {
+      this.#liveNotes.push(content);
+      if (this.#liveNotes.length > 6) this.#liveNotes.shift();
+      this.#log('queued', '直播互动等待下一轮');
+      this.#emit();
+    } else {
+      this.#start(content, 'live', {});
+    }
+  }
+
   choose(messageId, option) {
     const message = this.#messages.findLast(item => item.options?.length);
     if (message?.id === messageId && message.options.includes(option)) this.submit(option);
@@ -76,32 +116,40 @@ export class PetRuntime {
 
   dispose() {
     clearTimeout(this.#touchTimer);
+    this.#touches = 0;
+    this.#queuedTouches = 0;
+    this.#liveNotes = [];
     this.cancel();
   }
 
   #start(text, source, { count = 0, image }) {
     const id = ++this.#sequence;
-    const input = source === 'user' ? (image ? text + '［已附截图］' : text) : `触碰了小小轩 ${count} 次`;
+    const input = source === 'touch' ? `触碰了小小轩 ${count} 次` : (image ? text + '［已附截图］' : text);
     const reply = { id, role: 'assistant', text: '', status: 'running' };
     const turn = { id, reply, controller: new AbortController(), receipts: new Map(), presented: false };
-    const queuedCount = this.#queuedTouches;
+    const context = [
+      ...(this.#queuedTouches ? [`上轮期间用户触碰了桌宠 ${this.#queuedTouches} 次。`] : []),
+      ...this.#liveNotes,
+    ].join('\n');
     this.#queuedTouches = 0;
+    this.#liveNotes = [];
     this.#active = turn;
     this.#messages.push({ id: -id, role: 'user', text: input }, reply);
     this.#messages.splice(0, Math.max(0, this.#messages.length - MAX_MESSAGES));
-    this.#log('started', source === 'touch' ? `触碰合并 · ${count} 次` : `用户输入 · 回合 #${id}`);
+    const label = source === 'live' ? '直播互动' : '用户输入';
+    this.#log('started', source === 'touch' ? `触碰合并 · ${count} 次` : `${label} · 回合 #${id}`);
     this.#emit();
-    void this.#run(turn, text, queuedCount, image, source);
+    void this.#run(turn, text, context, image, source);
   }
 
-  async #run(turn, text, queuedCount, image, source) {
+  async #run(turn, text, context, image, source) {
     try {
       const result = await this.#adapter({
         text,
         image,
         source,
         history: this.#history.slice(),
-        context: queuedCount ? `上轮期间用户触碰了桌宠 ${queuedCount} 次。` : '',
+        context,
         signal: turn.controller.signal,
         onText: delta => {
           if (this.#active !== turn || turn.presented) return;
@@ -176,4 +224,10 @@ export class PetRuntime {
     this.#events.unshift({ kind, text, time: Date.now() });
     this.#events.length = Math.min(this.#events.length, MAX_EVENTS);
   }
+}
+
+function restoredRows(value, convert, limit, newestFirst = false) {
+  if (!Array.isArray(value)) return [];
+  return (newestFirst ? value.slice(0, limit) : value.slice(-limit))
+    .filter(row => row && typeof row === 'object').map(convert).filter(Boolean);
 }

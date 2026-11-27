@@ -88,6 +88,7 @@ h1 { font-size: 18px; letter-spacing: .06em; }
 .attachment button { font-size: 11px; }
 .inner { overflow: auto; padding: 20px 17px; }
 .inner h2 { font-size: 16px; margin-bottom: 16px; }
+.inner h3 { font-size: 13px; margin: 20px 0 9px; }
 .secondary { color: var(--muted); font-size: 12px; line-height: 1.6; }
 .event-list { list-style: none; padding: 0; display: grid; gap: 8px; }
 .event-list li { display: grid; grid-template-columns: 68px 1fr; gap: 8px; line-height: 1.5; padding: 9px; font-size: 12px; border-radius: 5px; background: #192d30; border-left: 2px solid var(--accent); overflow-wrap: anywhere; }
@@ -98,4 +99,13 @@ h1 { font-size: 18px; letter-spacing: .06em; }
 .settings-form input { color: inherit; background: #182a2c; border: 1px solid #3e5953; border-radius: 7px; padding: 9px; min-width: 0; }
 .settings-form button { justify-self: start; }
 #settings-status { margin-top: 15px; }
+.check { display: flex; align-items: center; gap: 7px; font-size: 12px; min-height: 26px; }
+.check input { accent-color: var(--accent); }
+.control-row { display: flex; gap: 6px; flex-wrap: wrap; }
+.control-row button { font-size: 12px; }
+#live-status { margin-bottom: 10px; }
+#live-note { margin: 10px 0; }
+#overlay-url { width: 100%; margin-top: 8px; background: #182a2c; color: #d1e8db; border: 1px solid #3e5953; border-radius: 7px; padding: 6px; }
+#hold-to-talk { touch-action: none; user-select: none; white-space: nowrap; }
+#hold-to-talk[data-recording] { color: #17252a; background: var(--accent); border-color: var(--accent); }
 @media (prefers-reduced-motion: reduce) { .pet-open.poked .figure { animation: none; } }

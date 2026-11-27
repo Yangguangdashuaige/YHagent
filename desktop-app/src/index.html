@@ -2,9 +2,10 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src blob:; connect-src 'none'; object-src 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="stylesheet" href="style.css">
+  <script defer src="voice-ui.js"></script>
   <script defer src="renderer.js"></script>
   <title>小小轩</title>
 </head>
@@ -30,6 +31,7 @@
     <nav class="tabs" role="tablist" aria-label="桌宠面板">
       <button type="button" data-tab="chat" role="tab" aria-controls="chat" aria-selected="true">会话</button>
       <button type="button" data-tab="events" role="tab" aria-controls="events" aria-selected="false">事件</button>
+      <button type="button" data-tab="live" role="tab" aria-controls="live" aria-selected="false">直播</button>
       <button type="button" data-tab="settings" role="tab" aria-controls="settings" aria-selected="false">设置</button>
     </nav>
     <section id="chat" class="tab-page chat-page" role="tabpanel" aria-label="会话">
@@ -47,14 +49,40 @@
       </div>
       <div id="attachment" class="attachment" hidden><img id="preview" alt="待发送的屏幕截图"><button type="button" id="discard">移除截图</button></div>
       <p id="capture-status" class="secondary" role="status" hidden></p>
+      <p id="voice-status" class="secondary" role="status" hidden></p>
       <form id="compose" class="compose">
         <textarea id="prompt" rows="2" placeholder="问小小轩…" aria-label="输入消息" maxlength="4000"></textarea>
-        <div class="compose-actions"><button id="capture" type="button" title="截屏并预览" hidden>截屏</button><button id="stop" type="button" hidden>停止</button><button type="submit" class="send" aria-label="发送消息">↑</button></div>
+        <div class="compose-actions"><button id="hold-to-talk" type="button" title="按住录音，松开识别" hidden>按住说</button><button id="capture" type="button" title="截屏并预览" hidden>截屏</button><button id="stop" type="button" hidden>停止</button><button type="submit" class="send" aria-label="发送消息">↑</button></div>
       </form>
     </section>
     <section id="events" class="tab-page inner" role="tabpanel" aria-label="事件" hidden>
       <h2>事件记录</h2><p class="secondary" id="event-empty">发生输入、打断或工具调用后，会显示在这里。</p>
       <ol id="event-list" class="event-list"></ol>
+    </section>
+    <section id="live" class="tab-page inner" role="tabpanel" aria-label="直播" hidden>
+      <h2>B 站直播</h2>
+      <p id="live-status" class="secondary" role="status"></p>
+      <form id="live-form" class="settings-form">
+        <label for="live-app-id">开放平台项目 ID</label><input id="live-app-id" inputmode="numeric" autocomplete="off">
+        <label for="live-key">Access Key</label><input id="live-key" type="password" autocomplete="off">
+        <label for="live-secret">Access Secret</label><input id="live-secret" type="password" autocomplete="off">
+        <label for="live-code">主播身份码</label><input id="live-code" type="password" autocomplete="off">
+        <div class="control-row">
+          <button id="live-connect" type="submit" class="primary">连接直播</button>
+          <button id="live-resume" type="button" hidden>用已保存凭据连接</button>
+          <button id="live-disconnect" type="button" hidden>断开直播</button>
+        </div>
+        <label class="check"><input id="pref-live-reply" type="checkbox">回应提到小小轩的弹幕，并将回复显示在 OBS</label>
+      </form>
+      <h3>OBS 浮层</h3>
+      <div class="control-row">
+        <button id="overlay-start" type="button">开启本地浮层</button>
+        <button id="overlay-stop" type="button" hidden>关闭浮层</button>
+        <button id="overlay-copy" type="button" hidden>复制 OBS 地址</button>
+      </div>
+      <input id="overlay-url" readonly hidden aria-label="OBS 浏览器源地址">
+      <p id="live-note" class="secondary" role="status"></p>
+      <ol id="live-events" class="event-list"></ol>
     </section>
     <section id="settings" class="tab-page inner" role="tabpanel" aria-label="设置" hidden>
       <h2>连接 YHagent</h2>
@@ -62,9 +90,15 @@
         <label for="url">服务地址</label><input id="url" placeholder="http://127.0.0.1:8080" autocomplete="off">
         <label for="token">访问令牌</label><input id="token" type="password" autocomplete="off">
         <button type="submit" class="primary">保存连接</button>
+        <button type="button" id="connection-test">测试连接</button>
         <button type="button" id="demo">切回本地演示</button>
       </form>
       <p id="settings-status" class="secondary" role="status"></p>
+      <h3>桌宠行为</h3>
+      <label class="check"><input id="pref-narration" type="checkbox">离线播报回复</label>
+      <p id="speech-model-status" class="secondary"></p>
+      <label class="check"><input id="pref-gaming" type="checkbox">游戏免打扰</label>
+      <p class="secondary">隐藏桌宠并暂停播报和快捷键。通过托盘菜单恢复。</p>
     </section>
   </main>
 </body>

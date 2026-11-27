@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { PetRuntime } from '../src/runtime.mjs';
-import { connectYHagent } from '../src/yhagent.mjs';
+import { checkYHagent, connectYHagent } from '../src/yhagent.mjs';
 
 const say = (id, script, details) => ({ id, name: 'pet_say', arguments: JSON.stringify({ script, details }) });
 
@@ -61,6 +61,23 @@ test('a burst of touches produces one turn and records the merged count', async 
   }
 });
 
+test('restored conversations resume at a new event ID and retain only prior completed context', async () => {
+  let history;
+  const runtime = new PetRuntime(async input => {
+    history = input.history;
+    return '续答';
+  }, () => {}, {
+    messages: [{ id: -20, role: 'user', text: '旧问题' }, { id: 20, role: 'assistant', text: '半截', status: 'running' }],
+    history: [{ role: 'user', content: '已完成的问题' }, { role: 'assistant', content: '已完成的回答' }],
+  });
+  assert.equal(runtime.snapshot().messages.at(-1).status, 'cancelled');
+  runtime.submit('新问题');
+  await Promise.resolve();
+  assert.equal(history.length, 2);
+  assert.equal(runtime.snapshot().messages.at(-1).id, 21);
+  assert.equal(runtime.snapshot().messages.at(-1).text, '续答');
+});
+
 const sse = (...values) => values.map(value =>
   'data: ' + (value === '[DONE]' ? value : JSON.stringify(value)) + '\r\n\r\n').join('');
 const choice = (delta, finish = null) => ({ choices: [{ delta, finish_reason: finish }] });
@@ -111,4 +128,14 @@ test('gateway reports a prematurely closed SSE stream while retaining received t
     onTool: () => assert.fail('No tool must execute for an incomplete response.'),
   }), /连接提前中断/);
   assert.equal(partial, '半截');
+});
+
+test('connection probe uses the models endpoint with the supplied token', async () => {
+  const result = await checkYHagent({ url: 'https://example.test/v1/chat/completions', token: 'test' },
+    async (url, { headers }) => {
+      assert.equal(url, 'https://example.test/v1/models');
+      assert.equal(headers.Authorization, 'Bearer test');
+      return Response.json({ data: [{ id: 'yhagent-delta' }] });
+    });
+  assert.equal(result, 'yhagent-delta');
 });
