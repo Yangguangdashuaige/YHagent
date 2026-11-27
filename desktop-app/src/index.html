@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="style.css">
+  <script defer src="renderer.js"></script>
+  <title>小小轩</title>
+</head>
+<body>
+  <template id="figure">
+    <span class="figure" aria-hidden="true"><i class="antenna"></i><i class="body"></i><i class="ear left"></i><i class="ear right"></i><i class="helmet"><i class="visor"><i></i><i></i></i></i><i class="feet"></i></span>
+  </template>
+  <main id="pet-view" hidden>
+    <div id="pet-target" class="pet-target">
+      <button id="pet-touch" class="pet-open" type="button" aria-label="触碰小小轩"></button>
+      <div class="pet-controls">
+        <span class="grip" title="拖动小小轩"><i></i><i></i><i></i></span>
+        <button id="pet-open" class="open-chat" type="button" aria-label="打开会话" title="打开会话">···</button>
+      </div>
+    </div>
+  </main>
+  <main id="bubble-view" hidden><p id="bubble-text"></p></main>
+  <main id="panel-view" hidden>
+    <header class="top">
+      <div class="identity"><span class="avatar" id="avatar"></span><div><h1>小小轩</h1><p id="connection" class="connection"></p></div></div>
+      <button type="button" class="icon" id="hide-panel" title="收起" aria-label="收起">⌄</button>
+    </header>
+    <nav class="tabs" role="tablist" aria-label="桌宠面板">
+      <button type="button" data-tab="chat" role="tab" aria-controls="chat" aria-selected="true">会话</button>
+      <button type="button" data-tab="events" role="tab" aria-controls="events" aria-selected="false">事件</button>
+      <button type="button" data-tab="settings" role="tab" aria-controls="settings" aria-selected="false">设置</button>
+    </nav>
+    <section id="chat" class="tab-page chat-page" role="tabpanel" aria-label="会话">
+      <div class="message-scroll" id="message-scroll">
+        <div id="welcome" class="welcome">
+          <div class="welcome-display"><div class="scope"></div><span id="hero"></span></div>
+          <h2>今天查点什么？</h2>
+          <div class="starters">
+            <button type="button" data-start="帮我查今天的钥匙价格">查钥匙价格</button>
+            <button type="button" data-start="帮我列几套成装方案">找战备成装</button>
+            <button type="button" data-start="给我几个选项">试试互动</button>
+          </div>
+        </div>
+        <ol id="messages" class="messages" aria-label="聊天记录"></ol>
+      </div>
+      <div id="attachment" class="attachment" hidden><img id="preview" alt="待发送的屏幕截图"><button type="button" id="discard">移除截图</button></div>
+      <p id="capture-status" class="secondary" role="status" hidden></p>
+      <form id="compose" class="compose">
+        <textarea id="prompt" rows="2" placeholder="问小小轩…" aria-label="输入消息" maxlength="4000"></textarea>
+        <div class="compose-actions"><button id="capture" type="button" title="截屏并预览" hidden>截屏</button><button id="stop" type="button" hidden>停止</button><button type="submit" class="send" aria-label="发送消息">↑</button></div>
+      </form>
+    </section>
+    <section id="events" class="tab-page inner" role="tabpanel" aria-label="事件" hidden>
+      <h2>事件记录</h2><p class="secondary" id="event-empty">发生输入、打断或工具调用后，会显示在这里。</p>
+      <ol id="event-list" class="event-list"></ol>
+    </section>
+    <section id="settings" class="tab-page inner" role="tabpanel" aria-label="设置" hidden>
+      <h2>连接 YHagent</h2>
+      <form id="settings-form" class="settings-form">
+        <label for="url">服务地址</label><input id="url" placeholder="http://127.0.0.1:8080" autocomplete="off">
+        <label for="token">访问令牌</label><input id="token" type="password" autocomplete="off">
+        <button type="submit" class="primary">保存连接</button>
+        <button type="button" id="demo">切回本地演示</button>
+      </form>
+      <p id="settings-status" class="secondary" role="status"></p>
+    </section>
+  </main>
+</body>
+</html>
