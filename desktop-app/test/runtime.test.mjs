@@ -55,9 +55,9 @@ test('clicks and a drag separated by normal pauses still produce one turn', t =>
     runtime.touch('drag');
     t.mock.timers.tick(900);
     runtime.touch();
-    t.mock.timers.tick(2100);
+    t.mock.timers.tick(1599);
     assert.equal(inputs.length, 0);
-    t.mock.timers.tick(100);
+    t.mock.timers.tick(1);
     assert.equal(inputs.length, 1);
     assert.match(inputs[0], /触碰了小小轩 2 次、拖动了小小轩 1 次/);
     assert.equal(runtime.snapshot().messages[0].text, '触碰了小小轩 2 次、拖动了小小轩 1 次');
@@ -66,7 +66,7 @@ test('clicks and a drag separated by normal pauses still produce one turn', t =>
   }
 });
 
-test('ongoing interaction flushes at the deadline and typed input absorbs the pending batch', t => {
+test('continuous same-kind touches do not wake periodically and settle before the wake delay', t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const inputs = [];
   const runtime = new PetRuntime(async input => {
@@ -74,16 +74,63 @@ test('ongoing interaction flushes at the deadline and typed input absorbs the pe
     return '收到';
   }, () => {});
   try {
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 8; i++) {
       runtime.touch();
       t.mock.timers.tick(1000);
     }
+    assert.equal(inputs.length, 0);
+    t.mock.timers.tick(1500);
+    assert.equal(inputs.length, 0);
+    t.mock.timers.tick(2499);
+    assert.equal(inputs.length, 0);
+    t.mock.timers.tick(1);
     assert.deepEqual(inputs.map(item => item.source), ['touch']);
+    assert.match(inputs[0].text, /触碰了小小轩 8 次/);
+  } finally {
+    runtime.dispose();
+  }
+});
+
+test('drag-only events piggyback and typed input takes over a scheduled wake', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const inputs = [];
+  const runtime = new PetRuntime(async input => {
+    inputs.push(input);
+    return '收到';
+  }, () => {});
+  try {
     runtime.touch('drag');
+    t.mock.timers.tick(10_000);
+    assert.equal(inputs.length, 0);
+    runtime.touch();
+    t.mock.timers.tick(2500);
+    assert.equal(inputs.length, 0);
     runtime.submit('我来提问');
-    t.mock.timers.tick(6000);
-    assert.deepEqual(inputs.map(item => item.source), ['touch', 'user']);
-    assert.match(inputs[1].context, /拖动了小小轩 1 次/);
+    t.mock.timers.tick(10_000);
+    assert.deepEqual(inputs.map(item => item.source), ['user']);
+    assert.match(inputs[0].context, /触碰了小小轩 1 次、拖动了小小轩 1 次/);
+  } finally {
+    runtime.dispose();
+  }
+});
+
+test('an interaction that happened during a reply only joins a future turn', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const inputs = [];
+  const first = Promise.withResolvers();
+  const runtime = new PetRuntime(input => {
+    inputs.push(input);
+    return inputs.length === 1 ? first.promise : Promise.resolve('收到');
+  }, () => {});
+  try {
+    runtime.submit('正在回复');
+    runtime.touch();
+    first.resolve('完成');
+    await Promise.resolve();
+    t.mock.timers.tick(8000);
+    assert.equal(inputs.length, 1);
+    runtime.submit('下一轮');
+    assert.match(inputs[1].context, /触碰了小小轩 1 次/);
   } finally {
     runtime.dispose();
   }

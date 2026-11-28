@@ -1,17 +1,16 @@
 const MAX_MESSAGES = 60;
 const MAX_EVENTS = 40;
-const TOUCH_IDLE_MS = 2200;
-const TOUCH_MAX_MS = 6000;
+const TOUCH_SETTLE_MS = 2500;
+const TOUCH_WAKE_DELAY_MS = 2500;
 
 export class PetRuntime {
   #adapter;
   #notify;
   #active;
   #touchTimer;
-  #touchDeadline;
-  #touches = { tap: 0, drag: 0 };
+  #touchWakeTimer;
+  #gesture;
   #queuedTouches = { tap: 0, drag: 0 };
-  #touchTiming;
   #readScreen;
   #liveNotes = [];
   #sequence = 0;
@@ -22,7 +21,6 @@ export class PetRuntime {
   constructor(adapter, notify, saved = {}, options = {}) {
     this.#adapter = adapter;
     this.#notify = notify;
-    this.#touchTiming = options.touchTiming ?? { idle: TOUCH_IDLE_MS, max: TOUCH_MAX_MS };
     this.#readScreen = options.readScreen;
     this.#messages = restoredRows(saved.messages, row => {
       if (!Number.isSafeInteger(row.id) || !['user', 'assistant'].includes(row.role) || typeof row.text !== 'string') return null;
@@ -65,7 +63,6 @@ export class PetRuntime {
     const input = typeof value === 'string' ? value.trim().slice(0, 4000) : '';
     const text = input || (image ? '请识别这张截图。' : '');
     if (!text) return;
-    this.#enqueueTouches(this.#takeTouches());
     this.cancel();
     for (const message of this.#messages) delete message.options;
     this.#start(text, 'user', { image });
@@ -73,39 +70,49 @@ export class PetRuntime {
 
   touch(kind = 'tap') {
     if (kind !== 'tap' && kind !== 'drag') return;
-    this.#touches[kind]++;
+    if (this.#gesture && this.#gesture.kind !== kind) this.#settleGesture();
+    this.#gesture ??= { kind, count: 0, canWake: false };
+    this.#gesture.count++;
+    if (kind === 'tap' && !this.#active) this.#gesture.canWake = true;
     clearTimeout(this.#touchTimer);
-    this.#touchTimer = setTimeout(() => this.#flushTouches(), this.#touchTiming.idle);
-    this.#touchDeadline ??= setTimeout(() => this.#flushTouches(), this.#touchTiming.max);
+    this.#touchTimer = setTimeout(() => this.#settleGesture(), TOUCH_SETTLE_MS);
   }
 
-  #takeTouches() {
+  #takeGesture() {
     clearTimeout(this.#touchTimer);
-    clearTimeout(this.#touchDeadline);
-    this.#touchTimer = this.#touchDeadline = undefined;
-    const interactions = this.#touches;
-    this.#touches = { tap: 0, drag: 0 };
-    return interactions;
+    this.#touchTimer = undefined;
+    const gesture = this.#gesture;
+    this.#gesture = undefined;
+    return gesture;
   }
 
-  #enqueueTouches({ tap, drag }) {
-    this.#queuedTouches.tap += tap;
-    this.#queuedTouches.drag += drag;
+  #drainTouches() {
+    clearTimeout(this.#touchWakeTimer);
+    this.#touchWakeTimer = undefined;
+    const gesture = this.#takeGesture();
+    if (gesture) this.#queuedTouches[gesture.kind] += gesture.count;
+    const touches = this.#queuedTouches;
+    this.#queuedTouches = { tap: 0, drag: 0 };
+    return touches;
   }
 
-  #flushTouches() {
-    const interactions = this.#takeTouches();
-    if (!interactions.tap && !interactions.drag) return;
-    if (this.#active) {
-      this.#enqueueTouches(interactions);
-      this.#log('queued', `合并互动 · ${describeTouches(interactions)}，等待下轮输入`);
-      this.#emit();
+  #settleGesture() {
+    const gesture = this.#takeGesture();
+    if (!gesture) return;
+    this.#queuedTouches[gesture.kind] += gesture.count;
+    if (gesture.canWake && !this.#active && !this.#touchWakeTimer) {
+      this.#touchWakeTimer = setTimeout(() => this.#wakeFromTouch(), TOUCH_WAKE_DELAY_MS);
       return;
     }
-    this.#enqueueTouches(interactions);
-    const batched = this.#queuedTouches;
-    this.#queuedTouches = { tap: 0, drag: 0 };
-    this.#start(`用户和桌宠互动：${describeTouches(batched)}。请简短回应这些动作。`, 'touch', { interactions: batched });
+    this.#log('queued', `互动待投递 · ${describeTouches({ [gesture.kind]: gesture.count })}`);
+    this.#emit();
+  }
+
+  #wakeFromTouch() {
+    this.#touchWakeTimer = undefined;
+    if (this.#active) return;
+    const interactions = this.#drainTouches();
+    this.#start(`用户和桌宠互动：${describeTouches(interactions)}。请简短回应这些动作。`, 'touch', { interactions });
   }
 
   observeLive({ name, text }) {
@@ -143,8 +150,7 @@ export class PetRuntime {
   }
 
   dispose() {
-    this.#takeTouches();
-    this.#queuedTouches = { tap: 0, drag: 0 };
+    this.#drainTouches();
     this.#liveNotes = [];
     this.cancel();
   }
@@ -154,12 +160,11 @@ export class PetRuntime {
     const input = source === 'touch' ? describeTouches(interactions) : (image ? text + '［已附截图］' : text);
     const reply = { id, role: 'assistant', text: '', status: 'running' };
     const turn = { id, source, reply, controller: new AbortController(), receipts: new Map(), presented: false, screenUsed: false };
-    const touchContext = describeTouches(this.#queuedTouches);
+    const touchContext = describeTouches(this.#drainTouches());
     const context = [
       ...(touchContext ? [`本轮前的互动：${touchContext}。`] : []),
       ...this.#liveNotes,
     ].join('\n');
-    this.#queuedTouches = { tap: 0, drag: 0 };
     this.#liveNotes = [];
     this.#active = turn;
     this.#messages.push({ id: -id, role: 'user', text: input }, reply);
