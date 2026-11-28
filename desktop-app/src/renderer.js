@@ -32,18 +32,37 @@ if (view === 'pet') {
   void bridge.state().then(showState);
 } else if (view === 'bubble') {
   document.body.classList.add('transparent');
-  byId('bubble-view').hidden = false;
+  const card = byId('bubble-view');
+  card.hidden = false;
   const text = byId('bubble-text');
   const caption = byId('bubble-status');
   const hint = byId('bubble-hint');
   const writer = window.createPetTypewriter(value => { text.textContent = value; });
+  let placement;
+  const alignCard = () => {
+    if (!placement) return;
+    const { side, tail } = placement;
+    if (side !== 'left' && side !== 'right') return;
+    const height = card.offsetHeight;
+    const top = Math.max(8, Math.min(tail + 24 - height, window.innerHeight - height - 8));
+    card.style.setProperty('--card-top', top + 'px');
+  };
+  const placeCard = anchor => {
+    if (!anchor) return;
+    placement = anchor;
+    card.dataset.side = anchor.side;
+    card.style.setProperty('--tail', anchor.tail + 'px');
+    alignCard();
+  };
   const showText = state => {
     const reply = state.messages.at(-1);
     const preview = state.voicePreview;
+    card.dataset.kind = preview ? 'voice' : 'reply';
     caption.hidden = !preview;
     if (preview) {
       caption.textContent = preview.phase === 'ready' ? '已转录' : preview.phase === 'recognizing' ? '正在确认转录…' : '正在听…';
       writer.set(preview.text, 'voice:' + preview.id, false);
+      text.scrollTop = text.scrollHeight;
       hint.hidden = true;
       return;
     }
@@ -52,9 +71,14 @@ if (view === 'pet') {
     writer.set(answer || (answering ? '正在回答…' : ''), answer ? reply.id : 'waiting', Boolean(answer));
     hint.hidden = !reply?.details;
   };
+  new ResizeObserver(alignCard).observe(card);
+  window.addEventListener('resize', alignCard);
+  bridge.onBubbleAnchor(placeCard);
+  void bridge.bubbleAnchor().then(placeCard);
   bridge.onState(showText);
   void bridge.state().then(showText);
 } else {
+  document.body.classList.add('transparent');
   byId('panel-view').hidden = false;
   mountFigure(byId('avatar'));
   mountFigure(byId('hero'));
@@ -127,6 +151,7 @@ if (view === 'pet') {
         const element = document.createElement('li');
         element.className = 'message ' + message.role;
         const text = document.createElement('div');
+        text.className = 'message-text';
         const details = document.createElement('div');
         details.className = 'answer-details';
         const options = document.createElement('div');
@@ -143,7 +168,17 @@ if (view === 'pet') {
           }),
           detailWriter: window.createPetTypewriter(value => {
             const follow = scrollIfFollowing();
-            details.textContent = value;
+            const lines = value ? value.split(/\r?\n/) : [];
+            lines.forEach((line, index) => {
+              let item = details.children[index];
+              if (!item) {
+                item = document.createElement('div');
+                item.className = 'detail-line';
+                details.append(item);
+              }
+              if (item.textContent !== line) item.textContent = line;
+            });
+            while (details.children.length > lines.length) details.lastElementChild.remove();
             follow();
           }),
         };

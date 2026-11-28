@@ -3,6 +3,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 const invoke = (method, ...args) => ipcRenderer.invoke('pet:' + method, ...args);
 contextBridge.exposeInMainWorld('pet', {
   state: () => invoke('state'),
+  bubbleAnchor: () => invoke('bubble-anchor'),
   open: () => invoke('open'),
   pointer: over => invoke('pointer', over),
   touch: () => invoke('touch'),
@@ -26,6 +27,7 @@ contextBridge.exposeInMainWorld('pet', {
   overlayStop: () => invoke('overlay-stop'),
   overlayCopy: () => invoke('overlay-copy'),
   onState: callback => { ipcRenderer.on('pet:update', (_, state) => callback(state)); },
+  onBubbleAnchor: callback => { ipcRenderer.on('pet:bubble-anchor', (_, anchor) => callback(anchor)); },
   onAudio: callback => { ipcRenderer.on('pet:audio', (_, audio) => callback(audio)); },
   onVoiceStop: callback => { ipcRenderer.on('pet:voice-stop', () => callback()); },
   onVoiceKey: callback => { ipcRenderer.on('pet:voice-key', (_, pressed) => callback(pressed)); },

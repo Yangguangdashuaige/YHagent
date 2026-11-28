@@ -23,7 +23,13 @@
       </div>
     </div>
   </main>
-  <main id="bubble-view" hidden><p id="bubble-status" hidden></p><p id="bubble-text"></p><p id="bubble-hint" hidden>完整回答见对话栏</p></main>
+  <main id="bubble-view" data-kind="reply" hidden>
+    <p id="bubble-name">小小轩</p>
+    <span class="waveform" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+    <p id="bubble-status" hidden></p>
+    <p id="bubble-text"></p>
+    <p id="bubble-hint" hidden>完整回答见对话栏</p>
+  </main>
   <main id="panel-view" hidden>
     <header class="top">
       <div class="identity"><span class="avatar" id="avatar"></span><div><h1>小小轩</h1><p id="connection" class="connection"></p></div></div>
@@ -53,7 +59,7 @@
       <p id="voice-status" class="secondary" role="status" hidden></p>
       <form id="compose" class="compose">
         <textarea id="prompt" rows="2" placeholder="问小小轩…" aria-label="输入消息" maxlength="4000"></textarea>
-        <div class="compose-actions"><button id="hold-to-talk" type="button" title="按住录音，松开识别" hidden>按住说</button><button id="capture" type="button" title="截屏并预览" hidden>截屏</button><button id="stop" type="button" hidden>停止</button><button type="submit" class="send" aria-label="发送消息">↑</button></div>
+        <div class="compose-actions"><button id="hold-to-talk" type="button" title="按住录音，松开识别" hidden>按住说</button><button id="capture" type="button" title="截屏并预览" hidden>截屏</button><button id="stop" type="button" hidden>停止</button><button type="submit" class="send">发送</button></div>
       </form>
     </section>
     <section id="events" class="tab-page inner" role="tabpanel" aria-label="事件" hidden>

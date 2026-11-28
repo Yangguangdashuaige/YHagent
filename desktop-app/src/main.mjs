@@ -11,6 +11,7 @@ import { ObsOverlay } from './overlay.mjs';
 import { ConversationJournal } from './journal.mjs';
 import { allowsAudioPermission, DEFAULT_VOICE_BINDING, describeVoiceBinding, normalizeVoiceBinding, voiceTransitions, windowsVoiceChord } from './voice-hotkey.mjs';
 import { VoiceTranscript } from './transcript.mjs';
+import { bubbleSize, placeBubble } from './bubble-placement.mjs';
 
 const html = fileURLToPath(new URL('./index.html', import.meta.url));
 const preload = fileURLToPath(new URL('./preload.cjs', import.meta.url));
@@ -18,6 +19,7 @@ const icon = fileURLToPath(new URL('./mark.png', import.meta.url));
 let pet;
 let panel;
 let bubble;
+let bubbleAnchor;
 let tray;
 let config;
 let settingsPath;
@@ -200,11 +202,11 @@ function snapBubble() {
   if (!bubble) return;
   const anchor = pet.getBounds();
   const area = screen.getDisplayMatching(anchor).workArea;
-  const width = Math.min(area.width, 360);
-  const height = 175;
-  const left = Math.max(area.x, Math.min(anchor.x + (anchor.width - width) / 2, area.x + area.width - width));
-  const top = anchor.y - height >= area.y ? anchor.y - height : Math.max(area.y, Math.min(anchor.y + anchor.height, area.y + area.height - height));
-  bubble.setBounds({ x: Math.round(left), y: top, width, height });
+  const { side, tail, bounds } = placeBubble(anchor, area);
+  bubble.setBounds(bounds);
+  if (side === bubbleAnchor?.side && tail === bubbleAnchor.tail) return;
+  bubbleAnchor = { side, tail };
+  bubble.webContents.send('pet:bubble-anchor', bubbleAnchor);
 }
 
 function onlineAdapter() {
@@ -261,11 +263,11 @@ function createWindows() {
   });
   panel = new BrowserWindow({
     width: 454, height: 625, minWidth: 300, minHeight: 350,
-    frame: false, skipTaskbar: true, alwaysOnTop: true, backgroundColor: '#101e21',
+    transparent: true, frame: false, hasShadow: false, skipTaskbar: true, alwaysOnTop: true,
     show: false, resizable: false, webPreferences: { ...webPreferences, backgroundThrottling: false }, icon,
   });
   bubble = new BrowserWindow({
-    width: 360, height: 175, transparent: true, frame: false, hasShadow: false,
+    ...bubbleSize, transparent: true, frame: false, hasShadow: false,
     focusable: false, skipTaskbar: true, alwaysOnTop: true, resizable: false,
     show: false, paintWhenInitiallyHidden: true, webPreferences,
   });
@@ -276,6 +278,7 @@ function createWindows() {
   }
   pet.setIgnoreMouseEvents(true, { forward: true });
   bubble.setIgnoreMouseEvents(true);
+  snapBubble();
   pet.on('move', () => { snapPanel(); snapBubble(); });
   pet.on('moved', () => { if (!config.gaming && pet.isVisible()) runtime.touch('drag'); });
   pet.once('ready-to-show', () => { if (!config.gaming) pet.showInactive(); });
@@ -385,6 +388,7 @@ function bind(channel, allowed, handler) {
 
 function bindIpc() {
   bind('state', ['pet', 'panel', 'bubble'], () => displayState());
+  bind('bubble-anchor', ['bubble'], () => bubbleAnchor);
   bind('open', ['pet'], openPanel);
   bind('pointer', ['pet'], over => pet.setIgnoreMouseEvents(over !== true, { forward: true }));
   bind('touch', ['pet'], () => { if (!config.gaming) runtime.touch(); });
