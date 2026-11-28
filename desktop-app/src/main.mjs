@@ -3,13 +3,13 @@ import { mkdirSync } from 'node:fs';
 import { readFile, writeFile, rename } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { join, resolve } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { PetRuntime } from './runtime.mjs';
 import { checkYHagent, connectYHagent, demoAdapter, normalizeEndpoint } from './yhagent.mjs';
 import { availableSpeech, OfflineSpeech } from './speech.mjs';
 import { BilibiliLive, credentials } from './bilibili.mjs';
 import { ObsOverlay } from './overlay.mjs';
 import { ConversationJournal } from './journal.mjs';
+import { allowsAudioPermission, VOICE_HOTKEY, voiceTransitions, windowsVoiceChord } from './voice-hotkey.mjs';
 
 const html = fileURLToPath(new URL('./index.html', import.meta.url));
 const preload = fileURLToPath(new URL('./preload.cjs', import.meta.url));
@@ -27,6 +27,10 @@ let saveQueue = Promise.resolve();
 let bubbleTimer;
 let capturing = false;
 let attachment;
+let voiceTimer;
+let voiceChord;
+let voiceHotkeyError = '';
+let voiceCaptureId = 0;
 let voiceGeneration = 0;
 let voiceReply = 0;
 let overlayReply = 0;
@@ -57,7 +61,9 @@ function displayState(snapshot = runtime.snapshot()) {
   return {
     ...snapshot,
     connection: { url: config.url, connected: Boolean(config.url), hasToken: Boolean(config.token) },
-    preferences: { gaming: config.gaming, narration: config.narration, liveReply: config.liveReply },
+    preferences: { gaming: config.gaming, narration: config.narration, liveReply: config.liveReply,
+      voiceHotkey: config.voiceHotkey, screenRead: config.screenRead },
+    voiceHotkey: { label: VOICE_HOTKEY, supported: process.platform === 'win32', error: voiceHotkeyError },
     speech: availableSpeech(modelsDir),
     live: { ...liveState, saved: Boolean(config.live), appId: config.live?.appId ?? '' },
   };
@@ -123,11 +129,13 @@ async function loadSettings() {
     } catch { /* A stale credential can be replaced in the Live tab. */ }
   }
   return { url, token, live: storedLive, gaming: stored.gaming === true,
-    narration: stored.narration === true, liveReply: stored.liveReply === true };
+    narration: stored.narration === true, liveReply: stored.liveReply === true,
+    voiceHotkey: stored.voiceHotkey === true, screenRead: stored.screenRead === true };
 }
 
 async function storeSettings(next) {
-  const stored = { url: next.url, gaming: next.gaming, narration: next.narration, liveReply: next.liveReply };
+  const stored = { url: next.url, gaming: next.gaming, narration: next.narration, liveReply: next.liveReply,
+    voiceHotkey: next.voiceHotkey, screenRead: next.screenRead };
   if (next.token || next.live) {
     if (!safeStorage.isEncryptionAvailable()) throw new Error('系统凭据存储暂时不可用。');
     if (next.token) stored.token = safeStorage.encryptString(next.token).toString('base64');
@@ -151,7 +159,7 @@ async function saveConnection(input) {
   const changed = url !== config.url;
   await storeSettings({ ...config, url, token });
   if (changed) attachment = undefined;
-  runtime.setAdapter(url ? connectYHagent(config) : demoAdapter);
+  runtime.setAdapter(onlineAdapter());
   publish();
 }
 
@@ -184,30 +192,46 @@ function snapBubble() {
   bubble.setBounds({ x: Math.round(left), y: top, width, height: 105 });
 }
 
-async function captureDisplay() {
-  if (capturing || !config.url) return { ok: false, message: '请先连接 YHagent。' };
+function onlineAdapter() {
+  return config.url ? connectYHagent({ ...config, allowScreen: () => config.screenRead && !config.gaming }) : demoAdapter;
+}
+
+async function screenImage(display, signal) {
+  if (capturing) throw new Error('正在读取另一张截图。');
+  if (config.gaming || !config.url) throw new Error('当前不可读取屏幕。');
+  signal?.throwIfAborted();
   capturing = true;
-  const display = screen.getDisplayMatching(panel.getBounds());
-  panel.hide();
-  pet.hide();
-  bubble.hide();
   try {
-    await delay(160);
-    const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 1280, height: 720 } });
+    const ratio = Math.min(1, 1600 / display.size.width, 1000 / display.size.height);
+    const thumbnailSize = { width: Math.max(1, Math.round(display.size.width * ratio)), height: Math.max(1, Math.round(display.size.height * ratio)) };
+    const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize });
+    signal?.throwIfAborted();
+    if (config.gaming || quitting) throw new Error('当前不可读取屏幕。');
     const source = sources.find(item => item.display_id === String(display.id)) ??
       (sources.length === 1 ? sources[0] : undefined);
-    if (!source || source.thumbnail.isEmpty()) return { ok: false, message: '没有取得当前屏幕的截图。' };
-    const bytes = source.thumbnail.toJPEG(82);
-    attachment = 'data:image/jpeg;base64,' + bytes.toString('base64');
-    return { ok: true, image: attachment };
-  } catch {
-    return { ok: false, message: '截图失败，请检查系统屏幕录制权限。' };
+    if (!source || source.thumbnail.isEmpty()) throw new Error('没有取得当前屏幕的截图。');
+    return 'data:image/jpeg;base64,' + source.thumbnail.toJPEG(85).toString('base64');
   } finally {
     capturing = false;
-    if (!quitting && !config.gaming) {
-      pet.showInactive();
-      openPanel();
-    }
+  }
+}
+
+async function readScreenForAgent(signal) {
+  if (!config.screenRead) throw new Error('请先在设置中允许按需读取屏幕。');
+  const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  const image = await screenImage(display, signal);
+  return config.screenRead ? image : undefined;
+}
+
+async function captureDisplay() {
+  try {
+    const url = config.url;
+    const image = await screenImage(screen.getDisplayMatching(panel.getBounds()));
+    if (config.url !== url) return { ok: false, message: '连接已切换，请重新截图。' };
+    attachment = image;
+    return { ok: true, image };
+  } catch (error) {
+    return { ok: false, message: error.message || '截图失败，请检查系统屏幕录制权限。' };
   }
 }
 
@@ -223,7 +247,7 @@ function createWindows() {
   panel = new BrowserWindow({
     width: 454, height: 625, minWidth: 300, minHeight: 350,
     frame: false, skipTaskbar: true, alwaysOnTop: true, backgroundColor: '#101e21',
-    show: false, resizable: false, webPreferences, icon,
+    show: false, resizable: false, webPreferences: { ...webPreferences, backgroundThrottling: false }, icon,
   });
   bubble = new BrowserWindow({
     width: 275, height: 105, transparent: true, frame: false, hasShadow: false,
@@ -233,10 +257,12 @@ function createWindows() {
   for (const window of [pet, panel, bubble]) {
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     window.webContents.on('will-navigate', event => event.preventDefault());
+    if (process.platform === 'win32') window.setContentProtection(true);
   }
   pet.setIgnoreMouseEvents(true, { forward: true });
   bubble.setIgnoreMouseEvents(true);
   pet.on('move', () => { snapPanel(); snapBubble(); });
+  pet.on('moved', () => { if (!config.gaming && pet.isVisible()) runtime.touch('drag'); });
   pet.once('ready-to-show', () => { if (!config.gaming) pet.showInactive(); });
   panel.on('close', event => {
     if (!quitting) {
@@ -246,15 +272,33 @@ function createWindows() {
   });
   const session = panel.webContents.session;
   session.setPermissionRequestHandler((webContents, permission, callback, details) => {
-    callback(webContents === panel.webContents && !config.gaming && permission === 'media' &&
-      details.mediaTypes?.length === 1 && details.mediaTypes[0] === 'audio');
+    callback(webContents === panel.webContents && !config.gaming && allowsAudioPermission(permission, details, true));
   });
   session.setPermissionCheckHandler((webContents, permission, _origin, details) => {
-    return webContents === panel.webContents && !config.gaming && permission === 'media' && details.mediaType === 'audio';
+    return webContents === panel.webContents && !config.gaming && allowsAudioPermission(permission, details);
   });
   void pet.loadFile(html, { query: { view: 'pet' } });
   void panel.loadFile(html, { query: { view: 'panel' } });
   void bubble.loadFile(html, { query: { view: 'bubble' } });
+}
+
+function configureVoiceHotkey() {
+  clearInterval(voiceTimer);
+  voiceTimer = undefined;
+  voiceCaptureId++;
+  panel.webContents.send('pet:voice-stop');
+  voiceHotkeyError = '';
+  if (process.platform !== 'win32' || !config.voiceHotkey || config.gaming || !availableSpeech(modelsDir).asr) return;
+  const dispatch = voiceTransitions(pressed => panel.webContents.send('pet:voice-key', pressed));
+  try {
+    voiceChord ??= windowsVoiceChord();
+    voiceTimer = setInterval(() => {
+      if (!panel.isDestroyed() && !panel.webContents.isLoading()) dispatch(voiceChord());
+    }, 35);
+    voiceTimer.unref();
+  } catch {
+    voiceHotkeyError = '无法读取系统快捷键。仍可使用面板内的录音按钮。';
+  }
 }
 
 function configureTray() {
@@ -272,11 +316,12 @@ function configureTray() {
 
 async function setPreferences(input) {
   const next = { ...config };
-  for (const field of ['gaming', 'narration', 'liveReply']) {
+  for (const field of ['gaming', 'narration', 'liveReply', 'voiceHotkey', 'screenRead']) {
     if (typeof input?.[field] === 'boolean') next[field] = input[field];
   }
   const gamingChanged = next.gaming !== config.gaming;
   const narrationChanged = next.narration !== config.narration;
+  const hotkeyChanged = next.voiceHotkey !== config.voiceHotkey;
   await storeSettings(next);
   if (gamingChanged) {
     if (config.gaming) {
@@ -289,6 +334,7 @@ async function setPreferences(input) {
     }
     configureTray();
   }
+  if (gamingChanged || hotkeyChanged) configureVoiceHotkey();
   if (config.gaming || !config.narration) stopNarration();
   if (narrationChanged && config.narration) voiceReply = runtime.snapshot().messages.at(-1)?.id;
   publish();
@@ -317,6 +363,7 @@ function bindIpc() {
   bind('close', ['panel'], () => panel.hide());
   bind('send', ['panel'], text => {
     if (config.gaming) return;
+    voiceCaptureId++;
     stopNarration();
     const image = config.url ? attachment : undefined;
     attachment = undefined;
@@ -324,8 +371,8 @@ function bindIpc() {
   });
   bind('capture', ['panel'], captureDisplay);
   bind('discard', ['panel'], () => { attachment = undefined; });
-  bind('choose', ['panel'], (id, option) => { stopNarration(); runtime.choose(id, option); });
-  bind('cancel', ['panel'], () => { stopNarration(); runtime.cancel(); });
+  bind('choose', ['panel'], (id, option) => { voiceCaptureId++; stopNarration(); runtime.choose(id, option); });
+  bind('cancel', ['panel'], () => { voiceCaptureId++; stopNarration(); runtime.cancel(); });
   bind('settings', ['panel'], input => serialize(() => saveConnection(input)));
   bind('connection-test', ['panel'], async input => {
     try {
@@ -334,16 +381,22 @@ function bindIpc() {
     } catch (error) { return { ok: false, message: error.message }; }
   });
   bind('preferences', ['panel'], input => serialize(() => setPreferences(input)));
-  bind('voice-begin', ['panel'], () => {
-    if (config.gaming || !availableSpeech(modelsDir).asr) return false;
+  bind('voice-begin', ['panel'], source => {
+    if (config.gaming || !availableSpeech(modelsDir).asr || (source === 'shortcut' && !config.voiceHotkey)) return 0;
     stopNarration();
     runtime.cancel();
-    return true;
+    return ++voiceCaptureId;
   });
-  bind('voice-recognize', ['panel'], async samples => {
+  bind('voice-recognize', ['panel'], async (samples, source, id) => {
     try {
-      if (config.gaming) throw new Error('游戏免打扰已启用。');
-      return { ok: true, text: await speech.recognize(samples) };
+      if (config.gaming || id !== voiceCaptureId) throw new Error('录音已取消。');
+      const text = await speech.recognize(samples);
+      if (config.gaming || id !== voiceCaptureId) throw new Error('录音已取消。');
+      if (text && source === 'shortcut' && config.voiceHotkey) {
+        runtime.submit(text);
+        return { ok: true, text, sent: true };
+      }
+      return { ok: true, text };
     } catch (error) { return { ok: false, message: error.message }; }
   });
   bind('live-start', ['panel'], input => serialize(async () => {
@@ -372,6 +425,7 @@ app.on('before-quit', event => {
   event.preventDefault();
   quitting = true;
   clearTimeout(bubbleTimer);
+  clearInterval(voiceTimer);
   runtime?.dispose();
   stopNarration();
   void Promise.allSettled([speech.dispose(), live.stop(), overlay.stop(), journal?.flush()]).finally(() => app.quit());
@@ -392,13 +446,14 @@ if (!app.requestSingleInstanceLock()) {
     journal = new ConversationJournal(join(app.getPath('userData'), 'conversation.json'));
     const saved = await journal.load();
     if (saved.scope !== config.url) saved.history = [];
-    runtime = new PetRuntime(config.url ? connectYHagent(config) : demoAdapter, publish, saved);
+    runtime = new PetRuntime(onlineAdapter(), publish, saved, { readScreen: readScreenForAgent });
     voiceReply = overlayReply = runtime.snapshot().messages.at(-1)?.id;
     bindIpc();
     createWindows();
     tray = new Tray(nativeImage.createFromPath(icon).resize({ width: 20, height: 20 }));
     tray.setToolTip('小小轩');
     configureTray();
+    configureVoiceHotkey();
     tray.on('click', openPanel);
   }).catch(error => {
     console.error('小小轩启动失败：', error);

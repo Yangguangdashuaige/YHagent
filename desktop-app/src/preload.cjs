@@ -15,8 +15,8 @@ contextBridge.exposeInMainWorld('pet', {
   save: input => invoke('settings', input),
   checkConnection: input => invoke('connection-test', input),
   preferences: input => invoke('preferences', input),
-  voiceBegin: () => invoke('voice-begin'),
-  voiceRecognize: samples => invoke('voice-recognize', samples),
+  voiceBegin: source => invoke('voice-begin', source),
+  voiceRecognize: (samples, source, id) => invoke('voice-recognize', samples, source, id),
   liveStart: input => invoke('live-start', input),
   liveStop: () => invoke('live-stop'),
   overlayStart: () => invoke('overlay-start'),
@@ -25,4 +25,5 @@ contextBridge.exposeInMainWorld('pet', {
   onState: callback => { ipcRenderer.on('pet:update', (_, state) => callback(state)); },
   onAudio: callback => { ipcRenderer.on('pet:audio', (_, audio) => callback(audio)); },
   onVoiceStop: callback => { ipcRenderer.on('pet:voice-stop', () => callback()); },
+  onVoiceKey: callback => { ipcRenderer.on('pet:voice-key', (_, pressed) => callback(pressed)); },
 });

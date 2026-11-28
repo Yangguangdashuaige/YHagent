@@ -1,6 +1,6 @@
 {
   "name": "yhagent-desktop",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "author": "YHagent",
   "description": "小小轩独立桌面客户端",
@@ -18,14 +18,25 @@
     "asar": false,
     "npmRebuild": false,
     "electronDist": "node_modules/electron/dist",
-    "files": ["src/**/*", "package.json"],
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
     "extraResources": [
       {
         "from": ".models",
         "to": "speech-models",
-        "filter": ["asr/model.int8.onnx", "asr/tokens.txt", "tts/**/*", "!**/*.partial"]
+        "filter": [
+          "asr/model.int8.onnx",
+          "asr/tokens.txt",
+          "tts/**/*",
+          "!**/*.partial"
+        ]
       },
-      { "from": "licenses/SenseVoice.txt", "to": "speech-models/asr/LICENSE" }
+      {
+        "from": "licenses/SenseVoice.txt",
+        "to": "speech-models/asr/LICENSE"
+      }
     ],
     "win": {
       "target": "nsis",
@@ -45,6 +56,7 @@
     "electron-builder": "26.18.1"
   },
   "dependencies": {
+    "koffi": "3.3.8",
     "sherpa-onnx-node": "2.0.3"
   }
 }

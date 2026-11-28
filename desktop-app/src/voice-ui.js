@@ -1,13 +1,10 @@
 window.createPetVoice = function createPetVoice({ bridge, button, prompt, status }) {
-  let stream;
-  let recorder;
-  let capture;
-  let timeout;
-  let held = false;
-  let busy = false;
-  let generation = 0;
+  const sampleRate = 16000;
+  const maxSamples = sampleRate * 25;
+  let recording;
   let audio;
   let audioUrl;
+
 
   function note(text) {
     status.textContent = text;
@@ -21,122 +18,151 @@ window.createPetVoice = function createPetVoice({ bridge, button, prompt, status
     audioUrl = undefined;
   }
 
-  function releaseMic() {
-    stream?.getTracks().forEach(track => track.stop());
-    stream = undefined;
+  function release(request) {
+    clearTimeout(request.limit);
+    request.stream?.getTracks().forEach(track => track.stop());
+    request.stream = undefined;
+    if (recording === request) delete button.dataset.recording;
   }
 
-  async function finalize(current, chunks) {
-    if (current !== generation) return;
-    if (!chunks.length) { busy = false; note('录音太短，请按住按钮说话。'); return; }
-    note('正在本地识别…');
-    let context;
+  function cleanup(request) {
+    release(request);
+    if (request.node) {
+      request.node.onaudioprocess = null;
+      request.node.disconnect();
+    }
+    request.context?.close().catch(() => {});
+    if (recording === request) recording = undefined;
+  }
+
+  async function finalize(request) {
+    if (recording !== request || request.processing) return;
+    request.processing = true;
     try {
-      context = new AudioContext();
-      const decoded = await context.decodeAudioData(await new Blob(chunks, { type: 'audio/webm' }).arrayBuffer());
-      const samples = Math.min(400_000, Math.floor(decoded.duration * 16000));
-      if (samples < 1600) { note('录音太短，请按住按钮说话。'); return; }
-      const resample = new OfflineAudioContext(1, samples, 16000);
-      const source = resample.createBufferSource();
-      source.buffer = decoded;
-      source.connect(resample.destination);
-      source.start();
-      const buffer = await resample.startRendering();
-      if (current !== generation) return;
-      const pcm = buffer.getChannelData(0);
+      if (request.size < sampleRate / 10) {
+        note('录音太短，请按住说话后再松开。');
+        return;
+      }
+      const pcm = new Float32Array(request.size);
+      let index = 0;
       let peak = 0;
-      for (const sample of pcm) peak = Math.max(peak, Math.abs(sample));
+      for (const chunk of request.chunks) {
+        pcm.set(chunk, index);
+        index += chunk.length;
+        for (const sample of chunk) peak = Math.max(peak, Math.abs(sample));
+      }
       if (peak < 0.008) { note('没有录到清晰的语音。'); return; }
-      const result = await bridge.voiceRecognize(pcm);
-      if (current !== generation) return;
+      note('正在本地识别…');
+      const result = await bridge.voiceRecognize(pcm, request.source, request.id);
+      if (recording !== request) return;
       if (!result.ok || !result.text) { note(result.message || '没有识别到语音。'); return; }
-      prompt.value = (prompt.value ? prompt.value.trimEnd() + ' ' : '') + result.text;
-      prompt.value = prompt.value.slice(0, 4000);
-      prompt.focus();
-      note('语音已转成文字，可编辑后发送。');
+      if (result.sent) {
+        note('语音已转成文字并发送。');
+      } else {
+        prompt.value = ((prompt.value ? prompt.value.trimEnd() + ' ' : '') + result.text).slice(0, 4000);
+        prompt.focus();
+        note('语音已转成文字，可编辑后发送。');
+      }
     } catch {
-      if (current === generation) note('本地语音识别失败。');
+      if (recording === request) note('本地语音识别失败。');
     } finally {
-      void context?.close().catch(() => {});
-      if (current === generation) busy = false;
+      cleanup(request);
     }
   }
 
-  async function begin() {
-    if (held || busy || button.hidden || button.disabled) return;
-    held = true;
-    busy = true;
-    const current = ++generation;
+  async function begin(source) {
+    if (recording || (source === 'button' && (button.hidden || button.disabled))) return;
+    const request = { source, chunks: [], size: 0, held: true };
+    recording = request;
     note('准备录音…');
     stopAudio();
     try {
-      if (!await bridge.voiceBegin()) { busy = false; held = false; note('离线识别暂时不可用。'); return; }
-      if (!held || current !== generation) return;
-      const microphone = await navigator.mediaDevices.getUserMedia({
-        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+      request.id = await bridge.voiceBegin(source);
+      if (recording !== request) return;
+      if (!request.id) { note('离线识别暂时不可用。'); cleanup(request); return; }
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true }, video: false,
       });
-      if (!held || current !== generation) {
-        microphone.getTracks().forEach(track => track.stop());
+      if (recording !== request) {
+        stream.getTracks().forEach(track => track.stop());
         return;
       }
-      stream = microphone;
-      capture = [];
-      recorder = new MediaRecorder(stream, { mimeType: 'audio/webm;codecs=opus' });
-      const chunks = capture;
-      recorder.addEventListener('dataavailable', event => { if (event.data.size) chunks.push(event.data); });
-      recorder.addEventListener('stop', () => { void finalize(current, chunks); }, { once: true });
-      recorder.start();
+      request.stream = stream;
+      const context = new AudioContext({ sampleRate });
+      request.context = context;
+      // The installed file: renderer cannot load AudioWorklet modules from its opaque origin.
+      const processor = context.createScriptProcessor(256, 1, 1);
+      request.node = processor;
+      const microphone = context.createMediaStreamSource(stream);
+      request.microphone = microphone;
+      const silence = context.createGain();
+      silence.gain.value = 0;
+      processor.onaudioprocess = ({ inputBuffer }) => {
+        if (recording !== request || !request.held) return;
+        const chunk = inputBuffer.getChannelData(0).slice(0, maxSamples - request.size);
+        if (chunk.length) {
+          request.chunks.push(chunk);
+          request.size += chunk.length;
+        }
+      };
+      microphone.connect(processor).connect(silence).connect(context.destination);
+      await context.resume();
+      if (recording !== request || !request.held) return;
       button.dataset.recording = 'true';
       note('录音中，松开识别。');
-      timeout = setTimeout(finish, 25000);
-    } catch {
-      if (current === generation) {
-        releaseMic();
-        busy = false;
-        held = false;
-        note('无法打开麦克风，请检查系统权限。');
-      }
+      request.limit = setTimeout(() => finish(source), 25000);
+    } catch (error) {
+      if (recording !== request) return;
+      note(error.name === 'NotAllowedError' ? '麦克风权限被拒绝，请在 Windows 设置中允许桌面应用使用麦克风。' :
+        error.name === 'NotFoundError' ? '找不到可用的麦克风。' :
+          '录音启动失败，请检查麦克风是否可用。');
+      cleanup(request);
     }
   }
 
-  function finish() {
-    if (!held) return;
-    held = false;
-    clearTimeout(timeout);
-    delete button.dataset.recording;
-    if (recorder?.state === 'recording') recorder.stop();
-    else { busy = false; generation++; note('请按住按钮说话。'); }
-    recorder = undefined;
-    releaseMic();
+  function finish(source) {
+    const request = recording;
+    if (!request?.held || request.source !== source) return;
+    request.held = false;
+    release(request);
+    if (!request.node) {
+      cleanup(request);
+      note('麦克风还没准备好，请按住说话后再松开。');
+      return;
+    }
+    request.microphone?.disconnect();
+    void finalize(request);
   }
 
   function cancel() {
-    generation++;
-    finish();
-    busy = false;
+    if (recording) cleanup(recording);
     note('');
   }
 
   button.addEventListener('pointerdown', event => {
     if (event.button !== 0) return;
     button.setPointerCapture(event.pointerId);
-    void begin();
+    void begin('button');
   });
-  button.addEventListener('pointerup', finish);
+  button.addEventListener('pointerup', () => finish('button'));
   button.addEventListener('pointercancel', cancel);
   button.addEventListener('keydown', event => {
     if (event.key !== ' ' && event.key !== 'Enter') return;
     event.preventDefault();
-    if (!event.repeat) void begin();
+    if (!event.repeat) void begin('button');
   });
   button.addEventListener('keyup', event => {
-    if (event.key === ' ' || event.key === 'Enter') { event.preventDefault(); finish(); }
+    if (event.key === ' ' || event.key === 'Enter') { event.preventDefault(); finish('button'); }
   });
-  window.addEventListener('blur', () => { if (held) cancel(); });
+  window.addEventListener('blur', () => { if (recording?.held && recording.source === 'button') cancel(); });
+  bridge.onVoiceKey(pressed => {
+    if (pressed) void begin('shortcut');
+    else finish('shortcut');
+  });
   bridge.onVoiceStop(cancel);
   bridge.onAudio(bytes => {
     stopAudio();
-    if (!bytes || held) return;
+    if (!bytes || recording) return;
     audioUrl = URL.createObjectURL(new Blob([bytes], { type: 'audio/wav' }));
     audio = new Audio(audioUrl);
     audio.addEventListener('ended', stopAudio, { once: true });

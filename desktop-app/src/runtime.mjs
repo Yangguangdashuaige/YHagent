@@ -1,23 +1,29 @@
 const MAX_MESSAGES = 60;
 const MAX_EVENTS = 40;
-const TOUCH_WINDOW_MS = 450;
+const TOUCH_IDLE_MS = 2200;
+const TOUCH_MAX_MS = 6000;
 
 export class PetRuntime {
   #adapter;
   #notify;
   #active;
   #touchTimer;
-  #touches = 0;
-  #queuedTouches = 0;
+  #touchDeadline;
+  #touches = { tap: 0, drag: 0 };
+  #queuedTouches = { tap: 0, drag: 0 };
+  #touchTiming;
+  #readScreen;
   #liveNotes = [];
   #sequence = 0;
   #messages = [];
   #events = [];
   #history = [];
 
-  constructor(adapter, notify, saved = {}) {
+  constructor(adapter, notify, saved = {}, options = {}) {
     this.#adapter = adapter;
     this.#notify = notify;
+    this.#touchTiming = options.touchTiming ?? { idle: TOUCH_IDLE_MS, max: TOUCH_MAX_MS };
+    this.#readScreen = options.readScreen;
     this.#messages = restoredRows(saved.messages, row => {
       if (!Number.isSafeInteger(row.id) || !['user', 'assistant'].includes(row.role) || typeof row.text !== 'string') return null;
       const result = { id: row.id, role: row.role, text: row.text.slice(0, 16000) };
@@ -59,25 +65,47 @@ export class PetRuntime {
     const input = typeof value === 'string' ? value.trim().slice(0, 4000) : '';
     const text = input || (image ? '请识别这张截图。' : '');
     if (!text) return;
+    this.#enqueueTouches(this.#takeTouches());
     this.cancel();
     for (const message of this.#messages) delete message.options;
     this.#start(text, 'user', { image });
   }
 
-  touch() {
-    this.#touches++;
+  touch(kind = 'tap') {
+    if (kind !== 'tap' && kind !== 'drag') return;
+    this.#touches[kind]++;
     clearTimeout(this.#touchTimer);
-    this.#touchTimer = setTimeout(() => {
-      const count = this.#touches;
-      this.#touches = 0;
-      if (this.#active) {
-        this.#queuedTouches += count;
-        this.#log('queued', `合并了 ${count} 次触碰，等待下轮输入`);
-        this.#emit();
-        return;
-      }
-      this.#start(`用户连续触碰桌宠 ${count} 次。请简短回应这个动作。`, 'touch', { count });
-    }, TOUCH_WINDOW_MS);
+    this.#touchTimer = setTimeout(() => this.#flushTouches(), this.#touchTiming.idle);
+    this.#touchDeadline ??= setTimeout(() => this.#flushTouches(), this.#touchTiming.max);
+  }
+
+  #takeTouches() {
+    clearTimeout(this.#touchTimer);
+    clearTimeout(this.#touchDeadline);
+    this.#touchTimer = this.#touchDeadline = undefined;
+    const interactions = this.#touches;
+    this.#touches = { tap: 0, drag: 0 };
+    return interactions;
+  }
+
+  #enqueueTouches({ tap, drag }) {
+    this.#queuedTouches.tap += tap;
+    this.#queuedTouches.drag += drag;
+  }
+
+  #flushTouches() {
+    const interactions = this.#takeTouches();
+    if (!interactions.tap && !interactions.drag) return;
+    if (this.#active) {
+      this.#enqueueTouches(interactions);
+      this.#log('queued', `合并互动 · ${describeTouches(interactions)}，等待下轮输入`);
+      this.#emit();
+      return;
+    }
+    this.#enqueueTouches(interactions);
+    const batched = this.#queuedTouches;
+    this.#queuedTouches = { tap: 0, drag: 0 };
+    this.#start(`用户和桌宠互动：${describeTouches(batched)}。请简短回应这些动作。`, 'touch', { interactions: batched });
   }
 
   observeLive({ name, text }) {
@@ -115,29 +143,29 @@ export class PetRuntime {
   }
 
   dispose() {
-    clearTimeout(this.#touchTimer);
-    this.#touches = 0;
-    this.#queuedTouches = 0;
+    this.#takeTouches();
+    this.#queuedTouches = { tap: 0, drag: 0 };
     this.#liveNotes = [];
     this.cancel();
   }
 
-  #start(text, source, { count = 0, image }) {
+  #start(text, source, { interactions, image }) {
     const id = ++this.#sequence;
-    const input = source === 'touch' ? `触碰了小小轩 ${count} 次` : (image ? text + '［已附截图］' : text);
+    const input = source === 'touch' ? describeTouches(interactions) : (image ? text + '［已附截图］' : text);
     const reply = { id, role: 'assistant', text: '', status: 'running' };
-    const turn = { id, reply, controller: new AbortController(), receipts: new Map(), presented: false };
+    const turn = { id, source, reply, controller: new AbortController(), receipts: new Map(), presented: false, screenUsed: false };
+    const touchContext = describeTouches(this.#queuedTouches);
     const context = [
-      ...(this.#queuedTouches ? [`上轮期间用户触碰了桌宠 ${this.#queuedTouches} 次。`] : []),
+      ...(touchContext ? [`本轮前的互动：${touchContext}。`] : []),
       ...this.#liveNotes,
     ].join('\n');
-    this.#queuedTouches = 0;
+    this.#queuedTouches = { tap: 0, drag: 0 };
     this.#liveNotes = [];
     this.#active = turn;
     this.#messages.push({ id: -id, role: 'user', text: input }, reply);
     this.#messages.splice(0, Math.max(0, this.#messages.length - MAX_MESSAGES));
     const label = source === 'live' ? '直播互动' : '用户输入';
-    this.#log('started', source === 'touch' ? `触碰合并 · ${count} 次` : `${label} · 回合 #${id}`);
+    this.#log('started', source === 'touch' ? `互动合并 · ${input}` : `${label} · 回合 #${id}`);
     this.#emit();
     void this.#run(turn, text, context, image, source);
   }
@@ -154,6 +182,11 @@ export class PetRuntime {
         onText: delta => {
           if (this.#active !== turn || turn.presented) return;
           turn.reply.text += delta;
+          this.#emit();
+        },
+        onReset: () => {
+          if (this.#active !== turn || turn.presented || !turn.reply.text) return;
+          turn.reply.text = '';
           this.#emit();
         },
         onTool: call => this.#applyTool(turn, call),
@@ -184,6 +217,11 @@ export class PetRuntime {
       this.#log('duplicate', `复用 ${call.name} 的回执`);
       this.#emit();
       return previous;
+    }
+    if (call.name === 'pet_read_screen') {
+      const attempt = this.#captureForTurn(turn);
+      turn.receipts.set(call.id, attempt);
+      return attempt;
     }
     let args;
     try { args = JSON.parse(call.arguments); } catch { args = null; }
@@ -216,6 +254,21 @@ export class PetRuntime {
     return receipt;
   }
 
+  async #captureForTurn(turn) {
+    if (!this.#readScreen || turn.source !== 'user' || turn.screenUsed) return '未读取屏幕。';
+    turn.screenUsed = true;
+    try {
+      const image = await this.#readScreen(turn.controller.signal);
+      if (this.#active !== turn || !image) return '未读取屏幕。';
+      this.#log('tool', '已读取一次当前屏幕');
+      this.#emit();
+      return { image };
+    } catch (error) {
+      if (this.#active !== turn) return '已停止读取屏幕。';
+      return error instanceof Error ? error.message : '读取屏幕失败。';
+    }
+  }
+
   #emit() {
     this.#notify(this.snapshot());
   }
@@ -224,6 +277,10 @@ export class PetRuntime {
     this.#events.unshift({ kind, text, time: Date.now() });
     this.#events.length = Math.min(this.#events.length, MAX_EVENTS);
   }
+}
+
+function describeTouches({ tap, drag }) {
+  return [tap ? `触碰了小小轩 ${tap} 次` : '', drag ? `拖动了小小轩 ${drag} 次` : ''].filter(Boolean).join('、');
 }
 
 function restoredRows(value, convert, limit, newestFirst = false) {

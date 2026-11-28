@@ -151,11 +151,16 @@ if (view === 'pet') {
       urlField.value = connection.url;
     }
     tokenField.placeholder = connection.hasToken ? '已保存 · 留空沿用' : '填写服务端令牌';
-    const { gaming, narration, liveReply } = state.preferences;
+    const { gaming, narration, liveReply, voiceHotkey, screenRead } = state.preferences;
     byId('pref-gaming').checked = gaming;
     byId('pref-narration').checked = narration;
     byId('pref-narration').disabled = !state.speech.tts;
     byId('pref-live-reply').checked = liveReply;
+    byId('pref-screen-read').checked = screenRead;
+    byId('pref-voice-hotkey').checked = voiceHotkey;
+    byId('pref-voice-hotkey').disabled = !state.speech.asr || !state.voiceHotkey.supported;
+    byId('voice-hotkey-status').textContent = state.voiceHotkey.error || (gaming ? '游戏免打扰期间暂停。' :
+      `按住 ${state.voiceHotkey.label} 说话，松开后识别并发送。`);
     voice.setAvailable(state.speech.asr && !gaming);
     byId('speech-model-status').textContent = state.speech.asr && state.speech.tts ? '已就绪，音频在本机处理。' :
       '缺少离线语音模型。源码运行时可执行 npm run models 安装。';
@@ -286,7 +291,10 @@ if (view === 'pet') {
       status.textContent = result.ok ? `连接可用 · ${result.model}` : result.message;
     } finally { button.disabled = false; }
   });
-  for (const [id, field] of [['pref-gaming', 'gaming'], ['pref-narration', 'narration'], ['pref-live-reply', 'liveReply']]) {
+  for (const [id, field] of [
+    ['pref-gaming', 'gaming'], ['pref-narration', 'narration'], ['pref-live-reply', 'liveReply'],
+    ['pref-voice-hotkey', 'voiceHotkey'], ['pref-screen-read', 'screenRead'],
+  ]) {
     byId(id).addEventListener('change', async event => {
       const checkbox = event.currentTarget;
       const desired = checkbox.checked;

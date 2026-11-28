@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { PetRuntime } from '../src/runtime.mjs';
 import { checkYHagent, connectYHagent } from '../src/yhagent.mjs';
+import { allowsAudioPermission, voiceTransitions } from '../src/voice-hotkey.mjs';
 
 const say = (id, script, details) => ({ id, name: 'pet_say', arguments: JSON.stringify({ script, details }) });
 
@@ -42,20 +42,48 @@ test('duplicate tool calls reuse their receipt without replacing the shown detai
   assert.equal(state.events.filter(event => event.kind === 'duplicate').length, 1);
 });
 
-test('a burst of touches produces one turn and records the merged count', async () => {
+test('clicks and a drag separated by normal pauses still produce one turn', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const inputs = [];
-  const firstTurn = Promise.withResolvers();
   const runtime = new PetRuntime(async input => {
     inputs.push(input.text);
-    firstTurn.resolve();
     return '收到';
   }, () => {});
   try {
-    for (let touch = 0; touch < 10; touch++) runtime.touch();
-    await Promise.race([firstTurn.promise, delay(1500, null, { ref: false })]);
+    runtime.touch();
+    t.mock.timers.tick(800);
+    runtime.touch('drag');
+    t.mock.timers.tick(900);
+    runtime.touch();
+    t.mock.timers.tick(2100);
+    assert.equal(inputs.length, 0);
+    t.mock.timers.tick(100);
     assert.equal(inputs.length, 1);
-    assert.match(inputs[0], /10 次/);
-    assert.equal(runtime.snapshot().messages[0].text, '触碰了小小轩 10 次');
+    assert.match(inputs[0], /触碰了小小轩 2 次、拖动了小小轩 1 次/);
+    assert.equal(runtime.snapshot().messages[0].text, '触碰了小小轩 2 次、拖动了小小轩 1 次');
+  } finally {
+    runtime.dispose();
+  }
+});
+
+test('ongoing interaction flushes at the deadline and typed input absorbs the pending batch', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const inputs = [];
+  const runtime = new PetRuntime(async input => {
+    inputs.push(input);
+    return '收到';
+  }, () => {});
+  try {
+    for (let i = 0; i < 6; i++) {
+      runtime.touch();
+      t.mock.timers.tick(1000);
+    }
+    assert.deepEqual(inputs.map(item => item.source), ['touch']);
+    runtime.touch('drag');
+    runtime.submit('我来提问');
+    t.mock.timers.tick(6000);
+    assert.deepEqual(inputs.map(item => item.source), ['touch', 'user']);
+    assert.match(inputs[1].context, /拖动了小小轩 1 次/);
   } finally {
     runtime.dispose();
   }
@@ -128,6 +156,67 @@ test('gateway reports a prematurely closed SSE stream while retaining received t
     onTool: () => assert.fail('No tool must execute for an incomplete response.'),
   }), /连接提前中断/);
   assert.equal(partial, '半截');
+});
+
+test('model-requested screen read sends one image to the existing gateway and resets provisional text', async () => {
+  const calls = [];
+  const image = 'data:image/jpeg;base64,AAAA';
+  let resets = 0;
+  let captures = 0;
+  const gateway = connectYHagent({ url: 'http://local.test/v1', allowScreen: () => true }, async (_, request) => {
+    calls.push(JSON.parse(request.body));
+    if (calls.length === 1) return streamed(sse(
+      choice({ content: '我看看…' }),
+      choice({ tool_calls: [{ index: 0, id: 'screen', function: { name: 'pet_read_screen', arguments: '{}' } }] }),
+      choice({}, 'tool_calls'), '[DONE]',
+    ));
+    return streamed(sse(choice({ content: '看到了菜单。' }), choice({}, 'stop'), '[DONE]'));
+  });
+  const answer = await gateway({
+    text: '看一下我屏幕。', source: 'user', history: [], signal: new AbortController().signal,
+    onText: () => {}, onReset: () => { resets++; }, onTool: call => {
+      assert.equal(call.name, 'pet_read_screen');
+      captures++;
+      return { image };
+    },
+  });
+  assert.equal(answer, '看到了菜单。');
+  assert.equal(resets, 1);
+  assert.equal(captures, 1);
+  assert.ok(calls[0].tools.some(item => item.function.name === 'pet_read_screen'));
+  assert.ok(!calls[1].tools.some(item => item.function.name === 'pet_read_screen'));
+  assert.deepEqual(calls[1].messages.at(-1).content, [
+    { type: 'text', text: '看一下我屏幕。' }, { type: 'image_url', image_url: { url: image } },
+  ]);
+});
+
+test('background events and disabled screen access never ask the capture callback', async () => {
+  for (const [source, enabled] of [['live', true], ['touch', true], ['user', false]]) {
+    const requestBodies = [];
+    const gateway = connectYHagent({ url: 'http://local.test', allowScreen: () => enabled }, async (_, request) => {
+      requestBodies.push(JSON.parse(request.body));
+      if (requestBodies.length === 1) return streamed(sse(
+        choice({ tool_calls: [{ index: 0, id: 'outside', function: { name: 'pet_read_screen', arguments: '{}' } }] }),
+        choice({}, 'tool_calls'), '[DONE]',
+      ));
+      return streamed(sse(choice({ content: '无法读取。' }), choice({}, 'stop'), '[DONE]'));
+    });
+    await gateway({ text: '看看屏幕', source, history: [], signal: new AbortController().signal,
+      onText: () => {}, onTool: () => assert.fail('The capture callback is unavailable') });
+    assert.ok(requestBodies.every(request => request.tools.every(item => item.function.name !== 'pet_read_screen')));
+    assert.equal(requestBodies[1].messages.at(-1).role, 'tool');
+  }
+});
+
+test('press-to-talk emits one press and release, including after startup with the chord already held', () => {
+  const events = [];
+  const update = voiceTransitions(event => events.push(event));
+  [true, true, false, true, true, false, false, true, false].forEach(update);
+  assert.deepEqual(events, [true, false, true, false]);
+  assert.equal(allowsAudioPermission('media', { mediaType: 'unknown' }), true);
+  assert.equal(allowsAudioPermission('media', { mediaTypes: ['audio'] }, true), true);
+  assert.equal(allowsAudioPermission('media', { mediaTypes: ['audio', 'video'] }, true), false);
+  assert.equal(allowsAudioPermission('media', { mediaType: 'audio', isMainFrame: false }), false);
 });
 
 test('connection probe uses the models endpoint with the supplied token', async () => {

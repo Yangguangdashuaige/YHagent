@@ -31,6 +31,15 @@ const tools = [
   },
 ];
 
+const screenTool = {
+  type: 'function',
+  function: {
+    name: 'pet_read_screen',
+    description: '当用户当前的问题需要看屏幕时，主动请求当前显示器的一帧截图。等收到图像再回答画面内容。',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+  },
+};
+
 export function normalizeEndpoint(value) {
   let url;
   try { url = new URL(value.trim()); } catch { throw new Error('请输入完整的 HTTP 或 HTTPS 服务地址。'); }
@@ -58,12 +67,16 @@ export async function checkYHagent({ url, token }, request = fetch) {
   return first.id;
 }
 
-export function connectYHagent({ url, token, model = 'yhagent' }, request = fetch) {
+export function connectYHagent({ url, token, model = 'yhagent', allowScreen = () => false }, request = fetch) {
   const endpoint = normalizeEndpoint(url) + '/chat/completions';
-  return async ({ text, image, history, context, signal, onText, onTool }) => {
+  return async ({ text, image, source, history, context, signal, onText, onReset, onTool }) => {
     const prompt = context ? `${text}\n\n桌宠补充事件：${context}` : text;
-    const content = image ? [{ type: 'text', text: prompt }, { type: 'image_url', image_url: { url: image } }] : prompt;
-    const messages = [{ role: 'system', content: SYSTEM }, ...history, { role: 'user', content }];
+    const start = picture => [{ role: 'system', content: SYSTEM }, ...history, {
+      role: 'user',
+      content: picture ? [{ type: 'text', text: prompt }, { type: 'image_url', image_url: { url: picture } }] : prompt,
+    }];
+    let messages = start(image);
+    let allowCapture = source === 'user' && !image && allowScreen();
     let answer = '';
     for (let pass = 0; pass < 6; pass++) {
       signal.throwIfAborted();
@@ -74,7 +87,7 @@ export function connectYHagent({ url, token, model = 'yhagent' }, request = fetc
           'Content-Type': 'application/json',
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-        body: JSON.stringify({ model, messages, tools, stream: true }),
+        body: JSON.stringify({ model, messages, tools: allowCapture ? [...tools, screenTool] : tools, stream: true }),
         signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]),
       });
       if (!response.ok) {
@@ -84,6 +97,17 @@ export function connectYHagent({ url, token, model = 'yhagent' }, request = fetc
       const { content, calls } = await readCompletion(response, onText);
       answer += content;
       if (calls.length === 0) return answer;
+      const screenCall = allowCapture ? calls.find(call => call.name === screenTool.function.name) : undefined;
+      const captured = screenCall ? await onTool(screenCall) : undefined;
+      if (screenCall) allowCapture = false;
+      signal.throwIfAborted();
+      if (captured?.image) {
+        // OpenAI-compatible tool receipts are text. Send the original question with the image as a user attachment.
+        messages = start(captured.image);
+        answer = '';
+        onReset?.();
+        continue;
+      }
       messages.push({
         role: 'assistant', content: content || null,
         tool_calls: calls.map(({ id, name, arguments: args }) => ({
@@ -92,7 +116,8 @@ export function connectYHagent({ url, token, model = 'yhagent' }, request = fetc
       });
       for (const call of calls) {
         signal.throwIfAborted();
-        messages.push({ role: 'tool', tool_call_id: call.id, content: await onTool(call) });
+        const receipt = call === screenCall ? captured : call.name === screenTool.function.name ? '本轮无法再次读取屏幕。' : await onTool(call);
+        messages.push({ role: 'tool', tool_call_id: call.id, content: receipt });
       }
     }
     throw new Error('本轮工具调用次数过多，已停止。');
