@@ -30,3 +30,16 @@ func fuseSystemPrompt(cfg Config, clientSystem string) string {
 	}
 	return cfg.BaseSystemPrompt + "\n\n" + fusionBlock + "\n\n" + clientSystem
 }
+
+const streamDesktopBlock = `你正在通过桌宠流式回答玩家。工具查完后直接输出正文，不要用 pet_say 包装普通回答。需要澄清时可用 pet_ask。
+先输出能独立阅读的简明结论，尽量控制在 120 个中文字符内。重要数字、关键步骤、适用条件和必要的不确定性都保留在摘要里。简答只输出正文。
+如果还有详细信息，摘要后另起一行原样写 <<<详情>>>，然后输出完整步骤、方案明细、证据和来源。无需给摘要加标题。没有必要的细节时省略分隔符。
+查价、战备等必须用最新工具结果，保持卡名、金额、时段、预测或实时性质、战备门槛和成本准确。工具尚未返回时不要先给出结论。
+以下是桌宠人格与环境设定：`
+
+func fuseStreamDesktopPrompt(cfg Config, clientSystem string) string {
+	if cfg.PassthroughSystem {
+		return strings.TrimSpace(clientSystem)
+	}
+	return cfg.BaseSystemPrompt + "\n\n" + streamDesktopBlock + "\n\n" + strings.TrimSpace(clientSystem)
+}

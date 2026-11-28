@@ -176,7 +176,7 @@ func (f *Facade) RunTurn(ctx context.Context, req ChatRequest, ev TurnEvents) (r
 		turnID = newFacadeTurnID()
 	}
 
-	msgs, isResume, daily, delivered := f.resolveContext(history)
+	msgs, isResume, daily, delivered := f.resolveContext(history, req.DesktopStream)
 	withDetails := clientHasDetails(req)
 	clientNames := clientToolNames(req)
 
@@ -398,8 +398,11 @@ const sessionIDForFacade = "coopanion"
 // resolveContext 组装本轮起跑上下文。续轮命中影子回合时返回其快照并按
 // wire→原生 id 映射合并客户端回执；否则（新回合 / pending 丢失降级）
 // 按客户端历史原样重建。
-func (f *Facade) resolveContext(history ParsedHistory) ([]chat.ChatCompletionRequestMessage, bool, []deltaapi.DailyKeyPrices, bool) {
-	system := f.fusedSystemPrompt(history.SystemText)
+func (f *Facade) resolveContext(history ParsedHistory, desktopStream bool) ([]chat.ChatCompletionRequestMessage, bool, []deltaapi.DailyKeyPrices, bool) {
+	system := fuseSystemPrompt(f.cfg, history.SystemText)
+	if desktopStream {
+		system = fuseStreamDesktopPrompt(f.cfg, history.SystemText)
+	}
 	base := append([]chat.ChatCompletionRequestMessage{ai.NewSystemMessage(system)}, history.Messages...)
 
 	// 续轮识别：消息末尾是 tool 回执（yhx_ 前缀）
@@ -437,11 +440,6 @@ func (f *Facade) resolveContext(history ParsedHistory) ([]chat.ChatCompletionReq
 	log.Printf("[openaicompat] 影子回合 %s 唤醒（回执 %d/%d）", relayTurnID, merged, len(stored.relays))
 	delivered := stored.finalReply && len(stored.relays) == 1 && petReplyDelivered(received[stored.relays[0].wireID])
 	return msgs, true, stored.daily, delivered
-}
-
-// fusedSystemPrompt 融合系统提示词（详见 prompt.go）。
-func (f *Facade) fusedSystemPrompt(clientSystem string) string {
-	return fuseSystemPrompt(f.cfg, clientSystem)
 }
 
 // toolsetFor 组装本轮下发给模型的工具集：服务端工具（剔除 ask_user——

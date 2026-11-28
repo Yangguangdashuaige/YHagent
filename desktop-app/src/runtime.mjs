@@ -1,3 +1,5 @@
+import { projectReply, replyIncludesSummary } from './reply.mjs';
+
 const MAX_MESSAGES = 60;
 const MAX_EVENTS = 40;
 const TOUCH_SETTLE_MS = 2500;
@@ -159,7 +161,7 @@ export class PetRuntime {
     const id = ++this.#sequence;
     const input = source === 'touch' ? describeTouches(interactions) : (image ? text + '［已附截图］' : text);
     const reply = { id, role: 'assistant', text: '', status: 'running' };
-    const turn = { id, source, reply, controller: new AbortController(), receipts: new Map(), presented: false, screenUsed: false };
+    const turn = { id, source, reply, controller: new AbortController(), receipts: new Map(), presented: false, raw: '', screenUsed: false };
     const touchContext = describeTouches(this.#drainTouches());
     const context = [
       ...(touchContext ? [`本轮前的互动：${touchContext}。`] : []),
@@ -186,21 +188,25 @@ export class PetRuntime {
         signal: turn.controller.signal,
         onText: delta => {
           if (this.#active !== turn || turn.presented) return;
-          turn.reply.text += delta;
+          turn.raw += delta;
+          Object.assign(turn.reply, projectReply(turn.raw));
           this.#emit();
         },
         onReset: () => {
-          if (this.#active !== turn || turn.presented || !turn.reply.text) return;
-          turn.reply.text = '';
+          if (this.#active !== turn || turn.presented || !turn.raw) return;
+          turn.raw = '';
+          Object.assign(turn.reply, { text: '', details: '' });
           this.#emit();
         },
         onTool: call => this.#applyTool(turn, call),
       });
       if (this.#active !== turn) return;
-      turn.reply.text ||= result || '这一轮没有收到可展示的内容。';
+      if (!turn.presented) Object.assign(turn.reply, projectReply(turn.raw || result || '这一轮没有收到可展示的内容。', true));
       turn.reply.status = 'done';
       this.#history.push({ role: 'user', content: text });
-      this.#history.push({ role: 'assistant', content: turn.reply.details || turn.reply.text });
+      const { text: summary, details } = turn.reply;
+      const complete = !details ? summary : replyIncludesSummary(summary, details) ? details : summary + '\n' + details;
+      this.#history.push({ role: 'assistant', content: complete });
       this.#history.splice(0, Math.max(0, this.#history.length - 16));
       this.#log('done', `回合 #${turn.id} 完成`);
     } catch (error) {
@@ -235,8 +241,8 @@ export class PetRuntime {
       const text = args.script.replace(/【[^】\n]*】|<[a-z][a-z0-9_, -]*>/gi, '').trim().slice(0, 12000);
       const details = typeof args.details === 'string' ? args.details.trim().slice(0, 16000) : '';
       if (text || details) {
-        turn.reply.text = text || details;
-        turn.reply.details = text && details !== text ? details : '';
+        if (text && details && text !== details) Object.assign(turn.reply, { text, details });
+        else Object.assign(turn.reply, projectReply(text || details, true));
         delete turn.reply.options;
         turn.presented = true;
         receipt = '已开始显示，内容已送达桌宠会话。';

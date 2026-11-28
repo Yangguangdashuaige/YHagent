@@ -20,8 +20,13 @@ button:hover { border-color: #7c9c78; background: #253939; }
 h1, h2, p, ol { margin: 0; }
 
 #pet-view { display: grid; place-items: center; height: 100vh; user-select: none; }
-#bubble-view { margin: 4px; padding: 10px 12px; border: 1px solid #4b6760; border-radius: 12px; background: #152729f2; font-size: 13px; line-height: 1.5; box-shadow: 0 2px 5px #0007; }
-#bubble-text { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; white-space: pre-wrap; overflow-wrap: anywhere; }
+#bubble-view { position: absolute; inset: auto 4px 4px; padding: 10px 12px; border: 1px solid #4b6760; border-radius: 12px; background: #152729f2; font-size: 13px; line-height: 1.5; box-shadow: 0 2px 5px #0007; }
+#bubble-text { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 7; overflow: hidden; white-space: pre-wrap; overflow-wrap: anywhere; }
+#bubble-status, #bubble-hint { font-size: 11px; color: var(--muted); }
+#bubble-status:not([hidden]) { margin-bottom: 4px; color: var(--accent); }
+#bubble-status:not([hidden]) + #bubble-text { display: block; overflow: auto; max-height: 128px; }
+#bubble-hint:not([hidden]) { margin-top: 5px; }
+.shortcut-actions { margin: 6px 0; }
 .pet-target { width: 118px; height: 117px; display: grid; justify-items: center; align-content: center; }
 .pet-open { display: grid; place-items: center; width: 102px; height: 96px; background: none; border: 0; padding: 0; }
 .pet-open:hover { background: none; }

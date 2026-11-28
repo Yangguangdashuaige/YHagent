@@ -31,6 +31,7 @@ type ChatRequest struct {
 	Messages         []WireMessage   `json:"messages"`
 	Tools            []WireTool      `json:"tools,omitempty"`
 	Stream           bool            `json:"stream,omitempty"`
+	DesktopStream    bool            `json:"desktop_stream_reply,omitempty"`
 	StreamOptions    *WireStreamOpts `json:"stream_options,omitempty"`
 	Temperature      *float64        `json:"temperature,omitempty"`
 	MaxTokens        *int            `json:"max_tokens,omitempty"`
@@ -125,9 +126,9 @@ type ChunkDelta struct {
 // arguments 全量）是合法形态——客户端按 index 累积分片，单块全量等价于
 // 拼接结果（Cortico response-assembly.ts 的 pendingCalls 累积器语义）。
 type WireToolCallChunk struct {
-	Index    int              `json:"index"`
-	ID       string           `json:"id,omitempty"`
-	Type     string           `json:"type,omitempty"`
+	Index    int             `json:"index"`
+	ID       string          `json:"id,omitempty"`
+	Type     string          `json:"type,omitempty"`
 	Function *WireToolCallFn `json:"function,omitempty"`
 }
 

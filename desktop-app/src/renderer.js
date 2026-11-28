@@ -33,9 +33,24 @@ if (view === 'pet') {
 } else if (view === 'bubble') {
   document.body.classList.add('transparent');
   byId('bubble-view').hidden = false;
+  const text = byId('bubble-text');
+  const caption = byId('bubble-status');
+  const hint = byId('bubble-hint');
+  const writer = window.createPetTypewriter(value => { text.textContent = value; });
   const showText = state => {
     const reply = state.messages.at(-1);
-    byId('bubble-text').textContent = reply?.role === 'assistant' ? reply.text : '';
+    const preview = state.voicePreview;
+    caption.hidden = !preview;
+    if (preview) {
+      caption.textContent = preview.phase === 'ready' ? '已转录' : preview.phase === 'recognizing' ? '正在确认转录…' : '正在听…';
+      writer.set(preview.text, 'voice:' + preview.id, false);
+      hint.hidden = true;
+      return;
+    }
+    const answering = reply?.role === 'assistant' && reply.status === 'running';
+    const answer = reply?.role === 'assistant' ? reply.text : '';
+    writer.set(answer || (answering ? '正在回答…' : ''), answer ? reply.id : 'waiting', Boolean(answer));
+    hint.hidden = !reply?.details;
   };
   bridge.onState(showText);
   void bridge.state().then(showText);
@@ -62,6 +77,13 @@ if (view === 'pet') {
   let capturing = false;
   let previousLiveEvents = '';
   let lastAppId;
+  let binding = false;
+  let savingBinding = false;
+
+  function scrollIfFollowing() {
+    const following = messageScroll.scrollHeight - messageScroll.scrollTop - messageScroll.clientHeight < 70;
+    return () => { if (following) messageScroll.scrollTop = messageScroll.scrollHeight; };
+  }
 
   function selectTab(name) {
     for (const tab of tabs) {
@@ -93,6 +115,8 @@ if (view === 'pet') {
     const ids = new Set(state.messages.map(message => message.id));
     for (const [id, row] of rows) {
       if (ids.has(id)) continue;
+      row.writer.stop();
+      row.detailWriter.stop();
       row.element.remove();
       rows.delete(id);
     }
@@ -110,14 +134,30 @@ if (view === 'pet') {
         const note = document.createElement('small');
         element.append(text, details, options, note);
         messageList.append(element);
-        row = { element, text, details, options, note };
+        row = {
+          element, text, details, options, note,
+          writer: window.createPetTypewriter(value => {
+            const follow = scrollIfFollowing();
+            text.textContent = value;
+            follow();
+          }),
+          detailWriter: window.createPetTypewriter(value => {
+            const follow = scrollIfFollowing();
+            details.textContent = value;
+            follow();
+          }),
+        };
         rows.set(message.id, row);
       }
       const text = message.text || (message.status === 'running' ? '处理中…' : '');
-      if (row.text.textContent !== text) row.text.textContent = text;
+      const animate = message.role === 'assistant' && message === state.messages.at(-1) && Boolean(message.text) &&
+        message.status !== 'cancelled';
+      row.writer.set(text, message.text ? message.id : 'waiting', animate);
       const details = message.details || '';
-      if (row.details.textContent !== details) row.details.textContent = details;
+      const prefix = message.text.replace(/…$/, '');
+      row.text.hidden = Boolean(prefix && details.startsWith(prefix));
       row.details.hidden = !details;
+      row.detailWriter.set(details, message.id, animate);
       const note = message.error || (message.status === 'cancelled' ? '已停止' : '');
       if (row.note.textContent !== note) row.note.textContent = note;
       row.note.hidden = !note;
@@ -159,6 +199,8 @@ if (view === 'pet') {
     byId('pref-screen-read').checked = screenRead;
     byId('pref-voice-hotkey').checked = voiceHotkey;
     byId('pref-voice-hotkey').disabled = !state.speech.asr || !state.voiceHotkey.supported;
+    byId('voice-bind').disabled = !state.voiceHotkey.supported;
+    byId('voice-bind-reset').disabled = !state.voiceHotkey.supported;
     byId('voice-hotkey-status').textContent = state.voiceHotkey.error || (gaming ? '游戏免打扰期间暂停。' :
       `按住 ${state.voiceHotkey.label} 说话，松开后识别并发送。`);
     voice.setAvailable(state.speech.asr && !gaming);
@@ -282,6 +324,50 @@ if (view === 'pet') {
     void save({ url: urlField.value, token: tokenField.value });
   });
   byId('demo').addEventListener('click', () => { void save({ url: '', token: '' }); });
+  const bindingStatus = byId('voice-bind-status');
+  const bindButton = byId('voice-bind');
+  function editBinding(active) {
+    binding = active;
+    bindButton.textContent = active ? '取消录入' : '修改绑定';
+    if (active) bindingStatus.textContent = '按下新快捷键，Esc 取消。';
+    void bridge.voiceBindingEdit(active);
+  }
+  async function saveBinding(value) {
+    if (savingBinding) return;
+    savingBinding = true;
+    try {
+      const result = await bridge.preferences({ voiceBinding: value });
+      bindingStatus.textContent = result.ok ? (value ? '快捷键已保存。' : '已恢复默认快捷键。') : result.message;
+      if (result.ok) editBinding(false);
+    } finally {
+      savingBinding = false;
+    }
+  }
+  const modifierOnly = code => /^(Control|Alt|Shift)(Left|Right)$/.test(code);
+  function captureBinding(event) {
+    if (!binding) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (savingBinding) return;
+    if (event.key === 'Escape') {
+      bindingStatus.textContent = '已取消录入。';
+      editBinding(false);
+    } else if (!event.repeat && (event.type === 'keyup') === modifierOnly(event.code)) {
+      void saveBinding({ code: event.code, ctrl: event.ctrlKey, alt: event.altKey, shift: event.shiftKey, meta: event.metaKey });
+    }
+  }
+  bindButton.addEventListener('click', () => {
+    if (binding) bindingStatus.textContent = '已取消录入。';
+    editBinding(!binding);
+  });
+  byId('voice-bind-reset').addEventListener('click', () => { void saveBinding(null); });
+  document.addEventListener('keydown', captureBinding, true);
+  document.addEventListener('keyup', captureBinding, true);
+  window.addEventListener('blur', () => {
+    if (!binding) return;
+    bindingStatus.textContent = '已取消录入。';
+    editBinding(false);
+  });
   byId('connection-test').addEventListener('click', async event => {
     const button = event.currentTarget;
     button.disabled = true;

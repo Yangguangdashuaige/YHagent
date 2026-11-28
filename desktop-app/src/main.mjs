@@ -9,7 +9,8 @@ import { availableSpeech, OfflineSpeech } from './speech.mjs';
 import { BilibiliLive, credentials } from './bilibili.mjs';
 import { ObsOverlay } from './overlay.mjs';
 import { ConversationJournal } from './journal.mjs';
-import { allowsAudioPermission, VOICE_HOTKEY, voiceTransitions, windowsVoiceChord } from './voice-hotkey.mjs';
+import { allowsAudioPermission, DEFAULT_VOICE_BINDING, describeVoiceBinding, normalizeVoiceBinding, voiceTransitions, windowsVoiceChord } from './voice-hotkey.mjs';
+import { VoiceTranscript } from './transcript.mjs';
 
 const html = fileURLToPath(new URL('./index.html', import.meta.url));
 const preload = fileURLToPath(new URL('./preload.cjs', import.meta.url));
@@ -25,12 +26,13 @@ let journal;
 let quitting = false;
 let saveQueue = Promise.resolve();
 let bubbleTimer;
+let timedBubbleReply;
 let capturing = false;
 let attachment;
 let voiceTimer;
-let voiceChord;
 let voiceHotkeyError = '';
-let voiceCaptureId = 0;
+let editingVoiceBinding = false;
+let transcriptTimer;
 let voiceGeneration = 0;
 let voiceReply = 0;
 let overlayReply = 0;
@@ -40,6 +42,7 @@ const overlay = new ObsOverlay();
 const modelsDir = process.env.YHAGENT_MODELS_DIR || (app.isPackaged ? join(process.resourcesPath, 'speech-models') :
   fileURLToPath(new URL('../.models/', import.meta.url)));
 const speech = new OfflineSpeech(modelsDir);
+const transcript = new VoiceTranscript(samples => speech.recognize(samples), () => { if (runtime) publish(); });
 const live = new BilibiliLive({
   status(phase, message) {
     liveState = { ...liveState, phase, message };
@@ -63,7 +66,8 @@ function displayState(snapshot = runtime.snapshot()) {
     connection: { url: config.url, connected: Boolean(config.url), hasToken: Boolean(config.token) },
     preferences: { gaming: config.gaming, narration: config.narration, liveReply: config.liveReply,
       voiceHotkey: config.voiceHotkey, screenRead: config.screenRead },
-    voiceHotkey: { label: VOICE_HOTKEY, supported: process.platform === 'win32', error: voiceHotkeyError },
+    voiceHotkey: { label: describeVoiceBinding(config.voiceBinding), supported: process.platform === 'win32', error: voiceHotkeyError },
+    voicePreview: transcript.snapshot(),
     speech: availableSpeech(modelsDir),
     live: { ...liveState, saved: Boolean(config.live), appId: config.live?.appId ?? '' },
   };
@@ -98,14 +102,23 @@ function publish(snapshot) {
   }
   narration(reply);
   if (!bubble || capturing || config.gaming || quitting) return;
-  if (!panel.isVisible() && reply?.role === 'assistant' && reply.text && reply.status !== 'cancelled') {
-    snapBubble();
-    bubble.showInactive();
+  const answering = reply?.status === 'running';
+  if (panel.isVisible() || (!state.voicePreview && !answering && (!reply?.text || reply.status === 'cancelled'))) {
     clearTimeout(bubbleTimer);
-    bubbleTimer = setTimeout(() => bubble.hide(), 7000);
-  } else {
     bubble.hide();
+    return;
   }
+  if (state.voicePreview || answering) {
+    clearTimeout(bubbleTimer);
+    timedBubbleReply = undefined;
+  } else {
+    if (timedBubbleReply === reply.id) return;
+    timedBubbleReply = reply.id;
+    clearTimeout(bubbleTimer);
+    bubbleTimer = setTimeout(() => bubble.hide(), 10_000);
+  }
+  snapBubble();
+  if (!bubble.isVisible()) bubble.showInactive();
 }
 
 async function loadSettings() {
@@ -130,12 +143,13 @@ async function loadSettings() {
   }
   return { url, token, live: storedLive, gaming: stored.gaming === true,
     narration: stored.narration === true, liveReply: stored.liveReply === true,
-    voiceHotkey: stored.voiceHotkey === true, screenRead: stored.screenRead === true };
+    voiceHotkey: stored.voiceHotkey === true, screenRead: stored.screenRead === true,
+    voiceBinding: normalizeVoiceBinding(stored.voiceBinding) ?? DEFAULT_VOICE_BINDING };
 }
 
 async function storeSettings(next) {
   const stored = { url: next.url, gaming: next.gaming, narration: next.narration, liveReply: next.liveReply,
-    voiceHotkey: next.voiceHotkey, screenRead: next.screenRead };
+    voiceHotkey: next.voiceHotkey, screenRead: next.screenRead, voiceBinding: next.voiceBinding };
   if (next.token || next.live) {
     if (!safeStorage.isEncryptionAvailable()) throw new Error('系统凭据存储暂时不可用。');
     if (next.token) stored.token = safeStorage.encryptString(next.token).toString('base64');
@@ -186,10 +200,11 @@ function snapBubble() {
   if (!bubble) return;
   const anchor = pet.getBounds();
   const area = screen.getDisplayMatching(anchor).workArea;
-  const width = Math.min(area.width, 275);
+  const width = Math.min(area.width, 360);
+  const height = 175;
   const left = Math.max(area.x, Math.min(anchor.x + (anchor.width - width) / 2, area.x + area.width - width));
-  const top = anchor.y - 100 >= area.y ? anchor.y - 100 : Math.min(anchor.y + anchor.height, area.y + area.height - 105);
-  bubble.setBounds({ x: Math.round(left), y: top, width, height: 105 });
+  const top = anchor.y - height >= area.y ? anchor.y - height : Math.max(area.y, Math.min(anchor.y + anchor.height, area.y + area.height - height));
+  bubble.setBounds({ x: Math.round(left), y: top, width, height });
 }
 
 function onlineAdapter() {
@@ -250,7 +265,7 @@ function createWindows() {
     show: false, resizable: false, webPreferences: { ...webPreferences, backgroundThrottling: false }, icon,
   });
   bubble = new BrowserWindow({
-    width: 275, height: 105, transparent: true, frame: false, hasShadow: false,
+    width: 360, height: 175, transparent: true, frame: false, hasShadow: false,
     focusable: false, skipTaskbar: true, alwaysOnTop: true, resizable: false,
     show: false, paintWhenInitiallyHidden: true, webPreferences,
   });
@@ -270,6 +285,13 @@ function createWindows() {
       panel.hide();
     }
   });
+  panel.on('hide', () => {
+    if (editingVoiceBinding) {
+      editingVoiceBinding = false;
+      configureVoiceHotkey();
+    }
+    if (!quitting) publish();
+  });
   const session = panel.webContents.session;
   session.setPermissionRequestHandler((webContents, permission, callback, details) => {
     callback(webContents === panel.webContents && !config.gaming && allowsAudioPermission(permission, details, true));
@@ -285,13 +307,13 @@ function createWindows() {
 function configureVoiceHotkey() {
   clearInterval(voiceTimer);
   voiceTimer = undefined;
-  voiceCaptureId++;
+  transcript.cancel();
   panel.webContents.send('pet:voice-stop');
   voiceHotkeyError = '';
-  if (process.platform !== 'win32' || !config.voiceHotkey || config.gaming || !availableSpeech(modelsDir).asr) return;
+  if (process.platform !== 'win32' || !config.voiceHotkey || config.gaming || editingVoiceBinding || !availableSpeech(modelsDir).asr) return;
   const dispatch = voiceTransitions(pressed => panel.webContents.send('pet:voice-key', pressed));
   try {
-    voiceChord ??= windowsVoiceChord();
+    const voiceChord = windowsVoiceChord(config.voiceBinding);
     voiceTimer = setInterval(() => {
       if (!panel.isDestroyed() && !panel.webContents.isLoading()) dispatch(voiceChord());
     }, 35);
@@ -309,7 +331,9 @@ function configureTray() {
     { label: '退出小小轩', click: () => app.quit() },
   ]));
   globalShortcut.unregisterAll();
-  if (!config.gaming && !globalShortcut.register('CommandOrControl+Shift+Space', openPanel)) {
+  const { code, alt, meta } = config.voiceBinding;
+  const panelShortcutUsedForVoice = config.voiceHotkey && code === 'Space' && !alt && !meta;
+  if (!config.gaming && !panelShortcutUsedForVoice && !globalShortcut.register('CommandOrControl+Shift+Space', openPanel)) {
     console.warn('小小轩快捷键 Ctrl+Shift+Space 已被占用。');
   }
 }
@@ -319,9 +343,13 @@ async function setPreferences(input) {
   for (const field of ['gaming', 'narration', 'liveReply', 'voiceHotkey', 'screenRead']) {
     if (typeof input?.[field] === 'boolean') next[field] = input[field];
   }
+  if (input && Object.hasOwn(input, 'voiceBinding')) {
+    next.voiceBinding = input.voiceBinding === null ? DEFAULT_VOICE_BINDING : normalizeVoiceBinding(input.voiceBinding);
+    if (!next.voiceBinding) throw new Error('请选择字母、数字、功能键或常用按键。');
+  }
   const gamingChanged = next.gaming !== config.gaming;
   const narrationChanged = next.narration !== config.narration;
-  const hotkeyChanged = next.voiceHotkey !== config.voiceHotkey;
+  const hotkeyChanged = next.voiceHotkey !== config.voiceHotkey || next.voiceBinding !== config.voiceBinding;
   await storeSettings(next);
   if (gamingChanged) {
     if (config.gaming) {
@@ -332,8 +360,8 @@ async function setPreferences(input) {
     } else if (!capturing) {
       pet.showInactive();
     }
-    configureTray();
   }
+  if (gamingChanged || hotkeyChanged) configureTray();
   if (gamingChanged || hotkeyChanged) configureVoiceHotkey();
   if (config.gaming || !config.narration) stopNarration();
   if (narrationChanged && config.narration) voiceReply = runtime.snapshot().messages.at(-1)?.id;
@@ -363,7 +391,7 @@ function bindIpc() {
   bind('close', ['panel'], () => panel.hide());
   bind('send', ['panel'], text => {
     if (config.gaming) return;
-    voiceCaptureId++;
+    transcript.cancel();
     stopNarration();
     const image = config.url ? attachment : undefined;
     attachment = undefined;
@@ -371,8 +399,8 @@ function bindIpc() {
   });
   bind('capture', ['panel'], captureDisplay);
   bind('discard', ['panel'], () => { attachment = undefined; });
-  bind('choose', ['panel'], (id, option) => { voiceCaptureId++; stopNarration(); runtime.choose(id, option); });
-  bind('cancel', ['panel'], () => { voiceCaptureId++; stopNarration(); runtime.cancel(); });
+  bind('choose', ['panel'], (id, option) => { transcript.cancel(); stopNarration(); runtime.choose(id, option); });
+  bind('cancel', ['panel'], () => { transcript.cancel(); stopNarration(); runtime.cancel(); });
   bind('settings', ['panel'], input => serialize(() => saveConnection(input)));
   bind('connection-test', ['panel'], async input => {
     try {
@@ -381,23 +409,36 @@ function bindIpc() {
     } catch (error) { return { ok: false, message: error.message }; }
   });
   bind('preferences', ['panel'], input => serialize(() => setPreferences(input)));
+  bind('voice-binding-edit', ['panel'], active => {
+    if (editingVoiceBinding === (active === true)) return;
+    editingVoiceBinding = active === true;
+    configureVoiceHotkey();
+  });
   bind('voice-begin', ['panel'], source => {
-    if (config.gaming || !availableSpeech(modelsDir).asr || (source === 'shortcut' && !config.voiceHotkey)) return 0;
+    if (config.gaming || editingVoiceBinding || !availableSpeech(modelsDir).asr || (source === 'shortcut' && !config.voiceHotkey)) return 0;
+    clearTimeout(transcriptTimer);
     stopNarration();
     runtime.cancel();
-    return ++voiceCaptureId;
+    return transcript.begin(source);
   });
-  bind('voice-recognize', ['panel'], async (samples, source, id) => {
+  bind('voice-preview', ['panel'], (samples, id) => transcript.preview(id, samples));
+  bind('voice-end', ['panel'], id => { if (Number.isSafeInteger(id)) transcript.cancel(id); });
+  bind('voice-recognize', ['panel'], async (samples, _source, id) => {
     try {
-      if (config.gaming || id !== voiceCaptureId) throw new Error('录音已取消。');
-      const text = await speech.recognize(samples);
-      if (config.gaming || id !== voiceCaptureId) throw new Error('录音已取消。');
+      const result = await transcript.finish(id, samples);
+      if (!result || config.gaming) throw new Error('录音已取消。');
+      const { text, source } = result;
       if (text && source === 'shortcut' && config.voiceHotkey) {
         runtime.submit(text);
+        transcriptTimer = setTimeout(() => transcript.cancel(id), 1200);
         return { ok: true, text, sent: true };
       }
+      transcript.cancel(id);
       return { ok: true, text };
-    } catch (error) { return { ok: false, message: error.message }; }
+    } catch (error) {
+      transcript.cancel(id);
+      return { ok: false, message: error.message };
+    }
   });
   bind('live-start', ['panel'], input => serialize(async () => {
     const liveConfig = input ? credentials(input) : config.live;
@@ -426,6 +467,7 @@ app.on('before-quit', event => {
   quitting = true;
   clearTimeout(bubbleTimer);
   clearInterval(voiceTimer);
+  clearTimeout(transcriptTimer);
   runtime?.dispose();
   stopNarration();
   void Promise.allSettled([speech.dispose(), live.stop(), overlay.stop(), journal?.flush()]).finally(() => app.quit());

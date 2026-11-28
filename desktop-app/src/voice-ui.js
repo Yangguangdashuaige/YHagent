@@ -20,43 +20,40 @@ window.createPetVoice = function createPetVoice({ bridge, button, prompt, status
 
   function release(request) {
     clearTimeout(request.limit);
+    clearInterval(request.previewTimer);
     request.stream?.getTracks().forEach(track => track.stop());
     request.stream = undefined;
     if (recording === request) delete button.dataset.recording;
   }
 
-  function cleanup(request) {
+  function cleanup(request, endPreview = true) {
     release(request);
     if (request.node) {
       request.node.onaudioprocess = null;
       request.node.disconnect();
     }
     request.context?.close().catch(() => {});
+    if (endPreview && request.id) void bridge.voiceEnd(request.id);
     if (recording === request) recording = undefined;
   }
 
   async function finalize(request) {
     if (recording !== request || request.processing) return;
     request.processing = true;
+    let keepPreview = false;
     try {
       if (request.size < sampleRate / 10) {
         note('录音太短，请按住说话后再松开。');
         return;
       }
-      const pcm = new Float32Array(request.size);
-      let index = 0;
-      let peak = 0;
-      for (const chunk of request.chunks) {
-        pcm.set(chunk, index);
-        index += chunk.length;
-        for (const sample of chunk) peak = Math.max(peak, Math.abs(sample));
-      }
-      if (peak < 0.008) { note('没有录到清晰的语音。'); return; }
+      const pcm = request.pcm.slice(0, request.size);
+      if (request.peak < 0.008) { note('没有录到清晰的语音。'); return; }
       note('正在本地识别…');
       const result = await bridge.voiceRecognize(pcm, request.source, request.id);
       if (recording !== request) return;
       if (!result.ok || !result.text) { note(result.message || '没有识别到语音。'); return; }
       if (result.sent) {
+        keepPreview = true;
         note('语音已转成文字并发送。');
       } else {
         prompt.value = ((prompt.value ? prompt.value.trimEnd() + ' ' : '') + result.text).slice(0, 4000);
@@ -66,19 +63,22 @@ window.createPetVoice = function createPetVoice({ bridge, button, prompt, status
     } catch {
       if (recording === request) note('本地语音识别失败。');
     } finally {
-      cleanup(request);
+      cleanup(request, !keepPreview);
     }
   }
 
   async function begin(source) {
     if (recording || (source === 'button' && (button.hidden || button.disabled))) return;
-    const request = { source, chunks: [], size: 0, held: true };
+    const request = { source, pcm: new Float32Array(maxSamples), size: 0, peak: 0, lastPreviewSize: 0, held: true };
     recording = request;
     note('准备录音…');
     stopAudio();
     try {
       request.id = await bridge.voiceBegin(source);
-      if (recording !== request) return;
+      if (recording !== request) {
+        if (request.id) void bridge.voiceEnd(request.id);
+        return;
+      }
       if (!request.id) { note('离线识别暂时不可用。'); cleanup(request); return; }
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true }, video: false,
@@ -99,10 +99,11 @@ window.createPetVoice = function createPetVoice({ bridge, button, prompt, status
       silence.gain.value = 0;
       processor.onaudioprocess = ({ inputBuffer }) => {
         if (recording !== request || !request.held) return;
-        const chunk = inputBuffer.getChannelData(0).slice(0, maxSamples - request.size);
+        const chunk = inputBuffer.getChannelData(0).subarray(0, maxSamples - request.size);
         if (chunk.length) {
-          request.chunks.push(chunk);
+          request.pcm.set(chunk, request.size);
           request.size += chunk.length;
+          for (const sample of chunk) request.peak = Math.max(request.peak, Math.abs(sample));
         }
       };
       microphone.connect(processor).connect(silence).connect(context.destination);
@@ -110,6 +111,13 @@ window.createPetVoice = function createPetVoice({ bridge, button, prompt, status
       if (recording !== request || !request.held) return;
       button.dataset.recording = 'true';
       note('录音中，松开识别。');
+      request.previewTimer = setInterval(() => {
+        if (request.previewBusy || request.peak < 0.008 || request.size - request.lastPreviewSize < 6400) return;
+        request.previewBusy = true;
+        request.lastPreviewSize = request.size;
+        void bridge.voicePreview(request.pcm.slice(0, request.size), request.id)
+          .catch(() => {}).finally(() => { request.previewBusy = false; });
+      }, 850);
       request.limit = setTimeout(() => finish(source), 25000);
     } catch (error) {
       if (recording !== request) return;

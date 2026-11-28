@@ -104,6 +104,26 @@ func simpleReq(extra string) ChatRequest {
 	return req
 }
 
+func TestDesktopStreamOptInUsesSummaryAndDetailsPrompt(t *testing.T) {
+	answer := "预计 25 万，适合单排。\n<<<详情>>>\n完整明细"
+	f, llm := newTestFacade([]fakeTurn{{text: answer}})
+	req := simpleReq("")
+	req.Stream = true
+	req.DesktopStream = true
+	var delivered string
+	res, err := f.RunTurn(context.Background(), req, TurnEvents{OnContent: func(text string) { delivered += text }})
+	if err != nil || delivered != answer || res.FinishReason != FinishStop {
+		t.Fatalf("流式回复为 %q，终态 %+v，错误 %v", delivered, res, err)
+	}
+	encoded, err := llm.lastMsgs[0].MarshalJSON()
+	var msg struct {
+		Content string `json:"content"`
+	}
+	if err != nil || json.Unmarshal(encoded, &msg) != nil || !strings.Contains(msg.Content, "<<<详情>>>") {
+		t.Fatalf("桌宠分层回答提示词缺失: %s", encoded)
+	}
+}
+
 func TestRunTurnPlainAnswer(t *testing.T) {
 	f, llm := newTestFacade([]fakeTurn{{text: "零号大坝密码是 123456"}})
 	res, err := f.RunTurn(context.Background(), simpleReq(""), TurnEvents{})

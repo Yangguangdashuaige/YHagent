@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 
-const SYSTEM = '你是小小轩，三角洲行动桌面助手。用简洁的中文回答。查实时游戏数据时使用服务端工具。用 pet_say 展示答复，用 pet_ask 展示需要用户选择的问题。';
+const SYSTEM = '你是小小轩，三角洲行动桌面助手。用简洁的中文回答并直接流式输出正文。长回答先给包含全部关键结论、数字和条件的简明摘要，再用独立一行 <<<详情>>> 分隔完整说明。查实时游戏数据时使用服务端工具。兼容桌宠工具时，pet_say 的 script 写摘要，details 写完整说明。用 pet_ask 展示需要用户选择的问题。';
 const tools = [
   {
     type: 'function',
@@ -87,7 +87,7 @@ export function connectYHagent({ url, token, model = 'yhagent', allowScreen = ()
           'Content-Type': 'application/json',
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-        body: JSON.stringify({ model, messages, tools: allowCapture ? [...tools, screenTool] : tools, stream: true }),
+        body: JSON.stringify({ model, messages, tools: allowCapture ? [...tools, screenTool] : tools, stream: true, desktop_stream_reply: true }),
         signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]),
       });
       if (!response.ok) {
