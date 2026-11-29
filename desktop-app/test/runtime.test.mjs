@@ -59,6 +59,42 @@ test('desktop gestures execute once in a user turn and never from a live comment
   assert.match(receipts[2], /未执行/);
 });
 
+test('a spoken or typed stay command is handled locally and confirms only after the save', async () => {
+  const saved = Promise.withResolvers();
+  const actions = [];
+  let adapterCalls = 0;
+  const runtime = new PetRuntime(async () => { adapterCalls++; }, () => {}, {}, {
+    motion: action => { actions.push(action); return saved.promise; },
+  });
+  runtime.submit('去屏幕最左边呆着', undefined, { spoken: true });
+  assert.equal(runtime.snapshot().messages.at(-1).status, 'running');
+  assert.equal(adapterCalls, 0);
+  assert.deepEqual(actions, [{ type: 'stay', to: 'left' }]);
+  saved.resolve({ ok: true, message: '已保存最左侧。' });
+  await Promise.resolve();
+  assert.equal(runtime.snapshot().messages.at(-1).text, '已保存最左侧。');
+});
+
+test('a retried model stay tool shares the same asynchronous save and receipt', async () => {
+  const saved = Promise.withResolvers();
+  const actions = [];
+  let receipts;
+  const runtime = new PetRuntime(async ({ onTool }) => {
+    const call = { id: 'left', name: 'pet_move_to', arguments: '{"to":"left","stay":true}' };
+    const first = onTool(call);
+    assert.equal(first, onTool(call));
+    receipts = await first;
+    return receipts;
+  }, () => {}, {}, { motion: action => { actions.push(action); return saved.promise; } });
+  runtime.submit('能不能以后在左边等我回来？');
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].type, 'stay');
+  saved.resolve({ ok: true, message: '记下了。' });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(receipts, '记下了。');
+});
+
 test('voice and live replies get separate delivery guidance and only user turns get motion tools', async () => {
   const requests = [];
   const adapter = connectYHagent({ url: 'http://127.0.0.1:8080', allowMotion: () => true }, async (_url, init) => {

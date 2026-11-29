@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { moveDestination, PetMotion } from '../src/pet-motion.mjs';
+import { normalizeStation, petPositionCommand, stationAt } from '../src/pet-station.mjs';
 
 const normal = { enabled: true, quiet: false, roam: true, reduced: false };
 const area = { x: 0, y: 24, width: 1000, height: 650 };
@@ -118,4 +119,29 @@ test('reduced motion does not patrol and manual crossing avoids animated travel'
   assert.equal(motion.move(20_100, 'left', 'run', true), true);
   assert.equal(bounds.x, 0);
   assert.equal(motion.pose.name, 'idle');
+});
+
+test('direct language distinguishes a persistent stay, temporary move and resumed patrol', () => {
+  assert.deepEqual(petPositionCommand('小小轩，请去屏幕最左边呆着。'), { type: 'stay', to: 'left' });
+  assert.deepEqual(petPositionCommand('以后都待在屏幕最右边'), { type: 'stay', to: 'right' });
+  assert.deepEqual(petPositionCommand('走到左边一直待着别乱动'), { type: 'stay', to: 'left' });
+  assert.deepEqual(petPositionCommand('去右边'), { type: 'move', to: 'right' });
+  assert.deepEqual(petPositionCommand('别动'), { type: 'stay', to: 'here' });
+  assert.deepEqual(petPositionCommand('继续自动巡逻'), { type: 'resume' });
+  assert.equal(petPositionCommand('怎么让桌宠去屏幕最左边？'), null);
+});
+
+test('a restored station uses the current work area of the saved screen and suppresses patrol', () => {
+  const { motion, bounds } = simulate();
+  const savedDisplay = { id: 41, workArea: otherScreen };
+  const saved = stationAt(bounds, savedDisplay, 'left');
+  const restored = normalizeStation(JSON.parse(JSON.stringify(saved)));
+  assert.deepEqual(restored, { displayId: 41, position: 0 });
+  const resizedArea = { ...otherScreen, x: -900, height: 700 };
+  motion.park(restored.position, resizedArea, true);
+  motion.tick(0, { ...normal, roam: false });
+  motion.tick(30_000, { ...normal, roam: false });
+  assert.deepEqual({ x: bounds.x, y: bounds.y }, { x: -900, y: 468 });
+  assert.equal(motion.pose.name, 'idle');
+  assert.equal(normalizeStation({ position: 5, displayId: 41 }), null);
 });

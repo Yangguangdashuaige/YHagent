@@ -1,12 +1,14 @@
 /* The approved portrait stays intact. The two square atlases use equal 2 × 2 cells. */
-.operator {
+:is(.operator, .puff) {
   width: 120px;
   height: 120px;
   transform-origin: center bottom;
-  background: url("art/rain-operator/idle.png") center bottom / auto 100% no-repeat;
+  background: center bottom / auto 100% no-repeat;
 }
+.operator { background-image: url("art/rain-operator/idle.png"); }
+.puff { background-image: url("art/puff/idle.png"); }
 
-.avatar .operator {
+.avatar :is(.operator, .puff) {
   width: 100%;
   height: 100%;
   margin: 0;
@@ -15,10 +17,11 @@
   background-position: center top;
   background-size: auto 108px;
 }
+.avatar .puff { background-size: auto 84px; }
 
-.welcome-display .operator { transform: none; }
-.pet-target:has(.operator) { width: 132px; height: 154px; }
-.pet-open:has(.operator) { width: 120px; height: 120px; }
+.welcome-display :is(.operator, .puff) { transform: none; }
+.pet-target:has(.operator, .puff) { width: 132px; height: 154px; }
+.pet-open:has(.operator, .puff) { width: 120px; height: 120px; }
 
 .pet-target[data-facing="left"] .figure { scale: -1 1; }
 .pet-open { position: relative; z-index: 2; }
@@ -155,14 +158,25 @@
 }
 @keyframes operator-boost { to { transform: translate(3px, 1px); } }
 
-.operator-rig {
+.pet-rig {
   display: none;
   width: 100%;
   height: 100%;
   pointer-events: none;
 }
-.pet-target[data-rig] .operator { background-image: none; animation: none; }
-.pet-target[data-rig] .operator-rig { display: block; }
+.pet-target[data-rig] :is(.operator, .puff) { background-image: none; animation: none; }
+.pet-target[data-rig] .pet-rig { display: block; }
+
+:is([data-pose="wink"], [data-pose="happy"], [data-pose="wave"], [data-pose="salute"], [data-pose="cheer"], [data-pose="sit"], [data-pose="sleep"]) .puff {
+  background-image: url("art/puff/actions.png");
+  background-size: 200% 200%;
+}
+:is([data-pose="wink"], [data-pose="happy"]) .puff { background-position: left top; animation: nod .58s ease-in-out; }
+:is([data-pose="wave"], [data-pose="salute"], [data-pose="cheer"]) .puff { background-position: right top; }
+:is([data-pose="sit"], [data-pose="sleep"]) .puff { transform: scale(.83); animation: none; }
+[data-pose="sit"] .puff { background-position: left bottom; }
+[data-pose="sleep"] .puff { background-position: right bottom; }
+[data-pose="sleep"]:has(.puff) .pet-effect { top: 59px; }
 
 .pet-target[data-reduced] *,
 .pet-target[data-reduced] *::after,

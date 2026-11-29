@@ -59,12 +59,13 @@ const motionTools = [
     type: 'function',
     function: {
       name: 'pet_move_to',
-      description: '仅在玩家明确要求桌宠换位置时使用。沿当前显示器的任务栏上沿移动桌宠。',
+      description: '仅在玩家明确要求桌宠换位置时使用。沿当前显示器的任务栏上沿移动桌宠。要求到位后待着、别乱动或记住位置时，将 stay 设为 true。',
       parameters: {
         type: 'object', required: ['to'], additionalProperties: false,
         properties: {
           to: { type: 'string', enum: ['left', 'center', 'right'] },
           mode: { type: 'string', enum: ['walk', 'run', 'boost'] },
+          stay: { type: 'boolean' },
         },
       },
     },

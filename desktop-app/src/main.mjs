@@ -13,6 +13,7 @@ import { allowsAudioPermission, DEFAULT_VOICE_BINDING, describeVoiceBinding, nor
 import { VoiceTranscript } from './transcript.mjs';
 import { bubbleSize, placeBubble } from './bubble-placement.mjs';
 import { PetMotion } from './pet-motion.mjs';
+import { normalizeStation, petPositionCommand, stationAt, stationLabel } from './pet-station.mjs';
 
 const html = fileURLToPath(new URL('./index.html', import.meta.url));
 const preload = fileURLToPath(new URL('./preload.cjs', import.meta.url));
@@ -26,6 +27,7 @@ let draggingPet;
 let petPointerRegion;
 let petAcceptsPointer = false;
 let lastPetTap;
+let pendingDragStation;
 let lastPetting = 0;
 let panel;
 let bubble;
@@ -78,7 +80,8 @@ function displayState(snapshot = runtime.snapshot()) {
     connection: { url: config.url, connected: Boolean(config.url), hasToken: Boolean(config.token) },
     preferences: { gaming: config.gaming, narration: config.narration, liveReply: config.liveReply,
       voiceHotkey: config.voiceHotkey, screenRead: config.screenRead, figure: config.figure,
-      patrol: config.patrol, motionMode: config.motionMode },
+      patrol: config.patrol && !config.station, motionMode: config.motionMode,
+      stationLabel: config.station ? stationLabel(config.station.position) : '' },
     petPose: motion?.pose,
     voiceHotkey: { label: describeVoiceBinding(config.voiceBinding), supported: process.platform === 'win32', error: voiceHotkeyError },
     voicePreview: transcript.snapshot(),
@@ -158,7 +161,9 @@ async function loadSettings() {
   }
   return { url, token, live: storedLive, gaming: stored.gaming === true,
     narration: stored.narration === true, liveReply: stored.liveReply === true,
-    figure: stored.figure === 'robot' ? 'robot' : 'operator', patrol: stored.patrol !== false,
+    figure: stored.figure === 'robot' ? 'robot' : stored.figure === 'operator' ? 'operator' : 'puff',
+    patrol: stored.patrol !== false,
+    station: Object.hasOwn(stored, 'station') ? normalizeStation(stored.station) : undefined,
     motionMode: ['full', 'reduced'].includes(stored.motionMode) ? stored.motionMode : 'system',
     voiceHotkey: stored.voiceHotkey === true, screenRead: stored.screenRead === true,
     voiceBinding: normalizeVoiceBinding(stored.voiceBinding) ?? DEFAULT_VOICE_BINDING };
@@ -167,7 +172,7 @@ async function loadSettings() {
 async function storeSettings(next) {
   const stored = { url: next.url, gaming: next.gaming, narration: next.narration, liveReply: next.liveReply,
     voiceHotkey: next.voiceHotkey, screenRead: next.screenRead, voiceBinding: next.voiceBinding,
-    figure: next.figure, patrol: next.patrol, motionMode: next.motionMode };
+    figure: next.figure, patrol: next.patrol, motionMode: next.motionMode, station: next.station ?? null };
   if (next.token || next.live) {
     if (!safeStorage.isEncryptionAvailable()) throw new Error('系统凭据存储暂时不可用。');
     if (next.token) stored.token = safeStorage.encryptString(next.token).toString('base64');
@@ -314,21 +319,23 @@ function createWindows() {
   });
   const fitPets = () => {
     if (quitting || pet.isDestroyed()) return;
-    motion.fit();
+    if (!parkPet(true)) motion.fit();
     if (bubble.isVisible()) snapBubble();
   };
   screen.on('display-metrics-changed', fitPets);
   screen.on('display-removed', fitPets);
+  screen.on('display-added', fitPets);
   pet.on('closed', () => {
     clearInterval(motionTimer);
     screen.off('display-metrics-changed', fitPets);
     screen.off('display-removed', fitPets);
+    screen.off('display-added', fitPets);
   });
   motionTimer = setInterval(updatePetMotion, 16);
   motionTimer.unref();
   pet.once('ready-to-show', () => {
     if (config.gaming) return;
-    motion.enter(performance.now(), reducePetMotion());
+    if (!parkPet(true)) motion.enter(performance.now(), reducePetMotion());
     pet.showInactive();
   });
   panel.on('close', event => {
@@ -364,6 +371,20 @@ function reducePetMotion() {
   return config.motionMode === 'reduced' || (config.motionMode === 'system' && systemReducedMotion);
 }
 
+function currentPetDisplay() {
+  return screen.getDisplayMatching(pet.getBounds());
+}
+
+function parkPet(interrupt = false) {
+  const station = pendingDragStation ?? config.station;
+  if (!station || draggingPet) return false;
+  const current = currentPetDisplay();
+  const display = current.id === station.displayId ? current :
+    screen.getAllDisplays().find(item => item.id === station.displayId) ?? current;
+  motion.park(station.position, display.workArea, interrupt);
+  return true;
+}
+
 function syncPetPointer(enabled) {
   let hit = Boolean(draggingPet);
   if (enabled && !hit && petPointerRegion) {
@@ -389,7 +410,18 @@ function finishPetDrag(now, cancelled, notify = false) {
   const press = draggingPet;
   if (!press) return;
   draggingPet = undefined;
-  const moved = motion.endDrag(now, reducePetMotion(), cancelled);
+  const moved = motion.endDrag(now, reducePetMotion() || Boolean(config.station), cancelled);
+  if (moved && !cancelled && config.station) {
+    const station = stationAt(pet.getBounds(), currentPetDisplay(), 'here');
+    if (station) {
+      pendingDragStation = station;
+      void serialize(async () => {
+        if (!config.station) return;
+        await storeSettings({ ...config, station });
+        publish();
+      }).then(() => { if (pendingDragStation === station) pendingDragStation = undefined; });
+    }
+  }
   if (notify) pet.webContents.send('pet:drag-ended');
   syncPetPointer(Boolean(canMovePet()));
   if (cancelled || moved || press.from !== 'body') {
@@ -426,15 +458,38 @@ function updatePetMotion() {
     }
   }
   motion.tick(now, {
-    enabled, roam: config.patrol, quiet: Boolean(pose || panel.isVisible()), pose, reduced: reducePetMotion(),
+    enabled, roam: config.patrol && !config.station, quiet: Boolean(pose || panel.isVisible()), pose, reduced: reducePetMotion(),
   });
+  if (enabled && !motion.translating) parkPet();
   syncPetPointer(enabled);
 }
 
 function requestPetMotion(action) {
   if (!canMovePet() || draggingPet) return false;
+  if (action?.type === 'resume' || action?.type === 'stay' || (action?.type === 'move' && config.station)) {
+    let message;
+    return serialize(async () => {
+      if (!canMovePet() || draggingPet) throw new Error('桌宠现在无法调整驻停位置。');
+      if (action.type === 'resume') {
+        await setPreferences({ patrol: true });
+        message = '恢复巡逻了。';
+        return;
+      }
+      const station = stationAt(pet.getBounds(), currentPetDisplay(), action.to);
+      if (!station) throw new Error('这个驻停位置无效。');
+      await storeSettings({ ...config, station });
+      if (canMovePet() && !draggingPet &&
+          (action.to === 'here' || !motion.move(performance.now(), station.position, 'walk', reducePetMotion(), true))) {
+        parkPet(true);
+      }
+      configureTray();
+      publish();
+      message = '记住了。我会在' + stationLabel(station.position) + '待着。说「恢复巡逻」就可以让我继续走动。';
+    }).then(result => result.ok ? { ok: true, message } : result);
+  }
   const now = performance.now();
-  if (action?.type === 'dash') return motion.dash(now, reducePetMotion());
+  if (action?.type === 'dash') return config.station ?
+    { ok: false, message: '正在驻停，恢复巡逻后就能冲刺。' } : motion.dash(now, reducePetMotion());
   if (action?.type === 'move') return motion.move(now, action.to, action.mode, reducePetMotion());
   return action?.type === 'act' && motion.act(now, action.actions);
 }
@@ -461,7 +516,7 @@ function configureVoiceHotkey() {
 function configureTray() {
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: '打开会话', enabled: !config.gaming, click: openPanel },
-    { label: '沿任务栏巡逻', type: 'checkbox', enabled: !config.gaming, checked: config.patrol,
+    { label: '沿任务栏巡逻', type: 'checkbox', enabled: !config.gaming, checked: config.patrol && !config.station,
       click: item => { void serialize(() => setPreferences({ patrol: item.checked })); } },
     { label: '游戏免打扰', type: 'checkbox', checked: config.gaming,
       click: item => { void serialize(() => setPreferences({ gaming: item.checked })); } },
@@ -480,7 +535,8 @@ async function setPreferences(input) {
   for (const field of ['gaming', 'narration', 'liveReply', 'voiceHotkey', 'screenRead', 'patrol']) {
     if (typeof input?.[field] === 'boolean') next[field] = input[field];
   }
-  if (input?.figure === 'operator' || input?.figure === 'robot') next.figure = input.figure;
+  if (['puff', 'operator', 'robot'].includes(input?.figure)) next.figure = input.figure;
+  if (input?.patrol === true) next.station = null;
   if (['system', 'full', 'reduced'].includes(input?.motionMode)) next.motionMode = input.motionMode;
   if (input && Object.hasOwn(input, 'voiceBinding')) {
     next.voiceBinding = input.voiceBinding === null ? DEFAULT_VOICE_BINDING : normalizeVoiceBinding(input.voiceBinding);
@@ -488,7 +544,7 @@ async function setPreferences(input) {
   }
   const gamingChanged = next.gaming !== config.gaming;
   const narrationChanged = next.narration !== config.narration;
-  const patrolChanged = next.patrol !== config.patrol;
+  const patrolChanged = next.patrol !== config.patrol || next.station !== config.station;
   const hotkeyChanged = next.voiceHotkey !== config.voiceHotkey || next.voiceBinding !== config.voiceBinding;
   await storeSettings(next);
   if (gamingChanged) {
@@ -498,6 +554,7 @@ async function setPreferences(input) {
       panel.webContents.send('pet:voice-stop');
       for (const window of [pet, panel, bubble]) window.hide();
     } else if (!capturing) {
+      parkPet(true);
       pet.showInactive();
     }
   }
@@ -525,7 +582,10 @@ function bind(channel, allowed, handler) {
 
 function bindIpc() {
   bind('state', ['pet', 'panel', 'bubble'], () => displayState());
-  bind('operator-texture', ['pet'], () => readFile(new URL('./art/rain-operator/idle.png', import.meta.url), 'base64'));
+  bind('figure-texture', ['pet'], kind => {
+    const path = kind === 'puff' ? './art/puff/idle.png' : kind === 'operator' ? './art/rain-operator/idle.png' : null;
+    return path ? readFile(new URL(path, import.meta.url), 'base64') : null;
+  });
   bind('bubble-anchor', ['bubble'], () => bubbleAnchor);
   bind('open', ['pet'], openPanel);
   bind('pointer-region', ['pet'], region => {
@@ -655,6 +715,17 @@ if (!app.requestSingleInstanceLock()) {
     journal = new ConversationJournal(join(app.getPath('userData'), 'conversation.json'));
     const saved = await journal.load();
     if (saved.scope !== config.url) saved.history = [];
+    if (config.station === undefined && saved.scope === config.url && Array.isArray(saved.messages)) {
+      const lastPosition = saved.messages.filter(row => row?.role === 'user' && typeof row.text === 'string')
+        .map(row => petPositionCommand(row.text)).findLast(Boolean);
+      if (lastPosition?.type === 'stay' && lastPosition.to !== 'here') {
+        const station = stationAt({ x: 0, width: 158 }, screen.getPrimaryDisplay(), lastPosition.to);
+        if (station) {
+          try { await storeSettings({ ...config, station }); }
+          catch { config.station = station; }
+        }
+      }
+    }
     runtime = new PetRuntime(onlineAdapter(), publish, saved, {
       readScreen: readScreenForAgent, motion: requestPetMotion,
     });

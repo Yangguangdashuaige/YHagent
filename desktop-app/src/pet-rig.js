@@ -1,7 +1,7 @@
-/* Warp the existing texture on the compositor; the rigid action atlas remains the fallback. */
-window.createOperatorRig = function createOperatorRig(target, host, loadTexture) {
+/* Each illustrated figure supplies its own texture and proportions to the same mesh. */
+window.createPetRig = function createPetRig(target, host, loadTexture) {
   const canvas = document.createElement('canvas');
-  canvas.className = 'operator-rig';
+  canvas.className = 'pet-rig';
   canvas.width = canvas.height = Math.min(360, Math.max(180, Math.round(120 * devicePixelRatio)));
   const gl = canvas.getContext('webgl', { alpha: true, premultipliedAlpha: false, antialias: true });
   if (!gl) return () => {};
@@ -9,6 +9,7 @@ window.createOperatorRig = function createOperatorRig(target, host, loadTexture)
   const vertex = [
     'attribute vec2 uv;',
     'uniform vec4 motion;',
+    'uniform float puff;',
     'varying vec2 imagePoint;',
     'void main() {',
     '  float phase = motion.x;',
@@ -17,7 +18,7 @@ window.createOperatorRig = function createOperatorRig(target, host, loadTexture)
     '  float breath = motion.w;',
     '  float forward = sin(phase);',
     '  float side = mix(-1.0, 1.0, smoothstep(0.49, 0.55, uv.x));',
-    '  float leg = smoothstep(0.62, 0.94, uv.y);',
+    '  float leg = smoothstep(0.62 + 0.13 * puff, 0.94, uv.y);',
     '  float lift = max(0.0, cos(phase) * side);',
     '  float arm = smoothstep(0.13, 0.28, abs(uv.x - 0.52)) * smoothstep(0.49, 0.68, uv.y) * (1.0 - smoothstep(0.70, 0.76, uv.y));',
     '  float planted = 1.0 - leg;',
@@ -73,6 +74,7 @@ window.createOperatorRig = function createOperatorRig(target, host, loadTexture)
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
   gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(elements), gl.STATIC_DRAW);
   const uniform = gl.getUniformLocation(program, 'motion');
+  const puff = gl.getUniformLocation(program, 'puff');
   gl.viewport(0, 0, canvas.width, canvas.height);
   gl.clearColor(0, 0, 0, 0);
   gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
@@ -87,7 +89,9 @@ window.createOperatorRig = function createOperatorRig(target, host, loadTexture)
     listen: [0, 0, -0.024], thinking: [0, 0, 0.018], talk: [0, 0, 0.012],
     look: [0, 0, -0.022],
   };
-  let ready = false;
+  const images = new Map();
+  let activeTexture;
+  let lost = false;
   let frame;
   let sprite;
   let previous;
@@ -98,15 +102,33 @@ window.createOperatorRig = function createOperatorRig(target, host, loadTexture)
   let breath = 0;
 
   function preset() {
-    return ready && !document.hidden && !target.hasAttribute('data-reduced') && host.dataset.figure === 'operator' &&
+    return !lost && activeTexture && activeTexture === host.dataset.figure && !document.hidden && !target.hasAttribute('data-reduced') &&
       poses[target.dataset.pose];
   }
 
+  function refreshTexture(kind) {
+    if (lost || activeTexture === kind || !['puff', 'operator'].includes(kind)) return;
+    const image = images.get(kind);
+    if (image?.naturalWidth) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
+      gl.uniform1f(puff, kind === 'puff' ? 1 : 0);
+      activeTexture = kind;
+    } else if (!image) {
+      const art = new Image();
+      images.set(kind, art);
+      art.onload = refresh;
+      // file: images are opaque origins in WebGL. Read the bundled texture through the scoped preload.
+      void loadTexture(kind).then(encoded => { art.src = 'data:image/png;base64,' + encoded; }).catch(() => {});
+    }
+  }
+
   function refresh() {
+    refreshTexture(host.dataset.figure);
     const active = preset();
     if (active) {
-      const figure = host.querySelector('.operator');
+      const figure = host.querySelector('.figure');
       if (figure !== sprite) {
+        target.removeAttribute('data-rig');
         sprite = figure;
         figure.append(canvas);
       }
@@ -144,15 +166,7 @@ window.createOperatorRig = function createOperatorRig(target, host, loadTexture)
     frame = requestAnimationFrame(draw);
   }
 
-  const image = new Image();
-  image.onload = () => {
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
-    ready = true;
-    refresh();
-  };
-  // file: images are opaque origins in WebGL. Read this bundled texture through the scoped preload.
-  void loadTexture().then(encoded => { image.src = 'data:image/png;base64,' + encoded; }).catch(() => {});
-  canvas.addEventListener('webglcontextlost', () => { ready = false; refresh(); });
+  canvas.addEventListener('webglcontextlost', () => { lost = true; refresh(); });
   document.addEventListener('visibilitychange', refresh);
   return refresh;
 };

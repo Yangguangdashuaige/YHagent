@@ -3,7 +3,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 const invoke = (method, ...args) => ipcRenderer.invoke('pet:' + method, ...args);
 contextBridge.exposeInMainWorld('pet', {
   state: () => invoke('state'),
-  operatorTexture: () => invoke('operator-texture'),
+  figureTexture: kind => invoke('figure-texture', kind),
   bubbleAnchor: () => invoke('bubble-anchor'),
   open: () => invoke('open'),
   pointerRegion: region => invoke('pointer-region', region),

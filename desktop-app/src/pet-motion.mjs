@@ -1,3 +1,5 @@
+import { positionFraction } from './pet-station.mjs';
+
 export const gestures = Object.freeze({
   stand: 450, jump: 700, hop: 480, look: 1550, turn: 460, nod: 650,
   shake: 680, spin: 760, sit: 2600, sleep: 6200, dizzy: 1100,
@@ -28,8 +30,8 @@ function easedTravel(progress, duration) {
 }
 
 export function moveDestination(to, bounds, area) {
-  const position = typeof to === 'string' ? { left: 0, center: 0.5, right: 1 }[to] : to;
-  if (!Number.isFinite(position) || position < 0 || position > 1) return null;
+  const position = positionFraction(to);
+  if (position === null) return null;
   const [left, right] = edges(bounds, area);
   return Math.round(left + (right - left) * position);
 }
@@ -51,6 +53,7 @@ export class PetMotion {
   }
 
   get pose() { return this.#pose; }
+  get translating() { return this.#job?.target !== undefined; }
 
   #show(name, restart = false) {
     if (!restart && name === this.#pose.name && this.#direction === this.#pose.direction) return;
@@ -78,6 +81,18 @@ export class PetMotion {
     if (this.#drag) return;
     this.#job = undefined;
     this.#ground();
+  }
+
+  park(position, area, interrupt = false) {
+    if (this.#drag) return;
+    const bounds = this.io.bounds();
+    const x = moveDestination(position, bounds, area);
+    const y = floor(bounds, area);
+    if (interrupt) {
+      this.#job = undefined;
+      this.#show('idle');
+    }
+    if (x !== null && (x !== bounds.x || y !== bounds.y)) this.#place(x, y);
   }
 
   enter(now, reduced) {
@@ -160,7 +175,7 @@ export class PetMotion {
     return true;
   }
 
-  move(now, to, mode = 'walk', reduced = false) {
+  move(now, to, mode = 'walk', reduced = false, passPointer = false) {
     if (this.#drag || typeof mode !== 'string' || !Object.hasOwn(strollSpeed, mode)) return false;
     const bounds = this.io.bounds();
     const area = this.io.area(bounds);
@@ -174,7 +189,7 @@ export class PetMotion {
       this.#wait(now);
       return true;
     }
-    return this.#beginMove(now, bounds, area, x, mode, true);
+    return this.#beginMove(now, bounds, area, x, mode, true, passPointer);
   }
 
   dash(now, reduced = false) {
@@ -189,7 +204,7 @@ export class PetMotion {
     return this.#beginMove(now, bounds, area, x, 'boost', true);
   }
 
-  #beginMove(now, bounds, area, target, name, manual) {
+  #beginMove(now, bounds, area, target, name, manual, passPointer = false) {
     const [left, right] = edges(bounds, area);
     target = clamp(target, left, right);
     const from = clamp(bounds.x, left, right);
@@ -197,7 +212,7 @@ export class PetMotion {
     if (distance < 2) return false;
     this.#direction = Math.sign(target - from);
     this.#job = {
-      name, manual, at: now, from, target,
+      name, manual, passPointer, at: now, from, target,
       duration: Math.max(260, 1000 * distance / strollSpeed[name]), floor: floor(bounds, area),
     };
     this.#show(name, true);
@@ -252,7 +267,7 @@ export class PetMotion {
     const job = this.#job;
     if (job) {
       const bounds = this.io.bounds();
-      if (job.target !== undefined && job.name !== 'fall' && this.#pointerOnPet(bounds)) {
+      if (job.target !== undefined && job.name !== 'fall' && !job.passPointer && this.#pointerOnPet(bounds)) {
         job.at += delta;
         this.#show('idle');
         return;

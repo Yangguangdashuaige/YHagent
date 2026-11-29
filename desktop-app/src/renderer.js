@@ -1,9 +1,9 @@
 const byId = id => document.getElementById(id);
 const bridge = window.pet;
 const view = new URL(location.href).searchParams.get('view');
-function mountFigure(host, kind = 'operator') {
+function mountFigure(host, kind = 'puff') {
   if (host.dataset.figure === kind) return;
-  const template = byId(kind === 'robot' ? 'figure' : 'operator-figure');
+  const template = byId(kind === 'robot' ? 'figure' : kind === 'operator' ? 'operator-figure' : 'puff-figure');
   host.replaceChildren(template.content.cloneNode(true));
   host.dataset.figure = kind;
 }
@@ -15,10 +15,10 @@ if (view === 'pet') {
   const button = byId('pet-touch');
   const grip = byId('pet-grip');
   mountFigure(button);
-  const updateRig = window.createOperatorRig(target, button, bridge.operatorTexture);
-  for (const file of ['walk.png', 'actions.png']) {
+  const updateRig = window.createPetRig(target, button, bridge.figureTexture);
+  for (const file of ['rain-operator/walk.png', 'rain-operator/actions.png', 'puff/actions.png']) {
     const atlas = new Image();
-    atlas.src = 'art/rain-operator/' + file;
+    atlas.src = 'art/' + file;
     void atlas.decode().catch(() => {});
   }
   let heldPointer;
@@ -290,11 +290,13 @@ if (view === 'pet') {
       urlField.value = connection.url;
     }
     tokenField.placeholder = connection.hasToken ? '已保存 · 留空沿用' : '填写服务端令牌';
-    const { gaming, narration, liveReply, voiceHotkey, screenRead, patrol, figure, motionMode } = state.preferences;
+    const { gaming, narration, liveReply, voiceHotkey, screenRead, patrol, figure, motionMode, stationLabel } = state.preferences;
     mountFigure(byId('avatar'), figure);
     mountFigure(byId('hero'), figure);
-    byId('pref-figure').value = figure || 'operator';
+    byId('pref-figure').value = figure || 'puff';
     byId('pref-patrol').checked = patrol !== false;
+    byId('pet-station-status').hidden = !stationLabel;
+    if (stationLabel) byId('pet-station-status').textContent = '已驻停在' + stationLabel + '，重启后恢复。';
     byId('pref-motion-mode').value = motionMode || 'system';
     byId('play-pet-action').disabled = gaming;
     byId('pref-gaming').checked = gaming;
@@ -496,7 +498,7 @@ if (view === 'pet') {
       }
     });
   }
-  for (const [id, field, fallback] of [['pref-figure', 'figure', 'operator'], ['pref-motion-mode', 'motionMode', 'system']]) {
+  for (const [id, field, fallback] of [['pref-figure', 'figure', 'puff'], ['pref-motion-mode', 'motionMode', 'system']]) {
     const setting = byId(id);
     setting.addEventListener('change', async () => {
       const result = await bridge.preferences({ [field]: setting.value });
@@ -507,12 +509,13 @@ if (view === 'pet') {
   }
   byId('play-pet-action').addEventListener('click', async () => {
     const selection = byId('pet-action').value;
-    const action = selection === 'boost' ? { type: 'dash' } :
+    const action = selection.startsWith('stay-') ? { type: 'stay', to: selection.slice(5) } :
+      selection === 'boost' ? { type: 'dash' } :
       ['left', 'center', 'right'].includes(selection) ?
         { type: 'move', to: selection, mode: selection === 'center' ? 'run' : 'walk' } :
         { type: 'act', actions: [selection] };
     const accepted = await bridge.motion(action);
-    byId('pet-action-status').textContent = accepted ? '' : '桌宠当前无法执行这个动作。';
+    byId('pet-action-status').textContent = accepted?.message || (accepted ? '' : '桌宠当前无法执行这个动作。');
   });
   byId('live-form').addEventListener('submit', async event => {
     event.preventDefault();

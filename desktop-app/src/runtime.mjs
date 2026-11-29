@@ -1,4 +1,5 @@
 import { projectReply, replyIncludesSummary } from './reply.mjs';
+import { petPositionCommand } from './pet-station.mjs';
 
 const MAX_MESSAGES = 60;
 const MAX_EVENTS = 40;
@@ -181,7 +182,8 @@ export class PetRuntime {
 
   async #run(turn, text, context, image, source, spoken, interactions) {
     try {
-      const result = await this.#adapter({
+      const position = source === 'user' && !image && this.#motion ? petPositionCommand(text) : null;
+      const result = position ? motionReply(await this.#motion(position)) : await this.#adapter({
         text,
         image,
         source,
@@ -243,8 +245,14 @@ export class PetRuntime {
     let receipt = '未执行，工具名称或参数无效。';
     if (args && turn.source === 'user' && (call.name === 'pet_act' || call.name === 'pet_move_to')) {
       const action = call.name === 'pet_act' ? { type: 'act', actions: args.actions } :
-        { type: 'move', to: args.to, mode: args.mode };
-      receipt = this.#motion?.(action) ? '桌宠已接到动作指令。' : '当前无法安排该动作。';
+        { type: args.stay === true ? 'stay' : 'move', to: args.to, mode: args.mode };
+      const result = this.#motion?.(action);
+      if (result?.then) {
+        const pending = result.then(value => this.#toolReceipt(turn, call, motionReply(value)));
+        turn.receipts.set(call.id, pending);
+        return pending;
+      }
+      receipt = motionReply(result);
     }
     if (call.name === 'pet_say' && typeof args?.script === 'string') {
       const text = args.script.replace(/【[^】\n]*】|<[a-z][a-z0-9_, -]*>/gi, '').trim().slice(0, 12000);
@@ -268,9 +276,15 @@ export class PetRuntime {
         receipt = '选项已显示，等待用户下一轮选择。';
       }
     }
+    return this.#toolReceipt(turn, call, receipt);
+  }
+
+  #toolReceipt(turn, call, receipt) {
     turn.receipts.set(call.id, receipt);
-    this.#log('tool', `${call.name} · ${receipt}`);
-    this.#emit();
+    if (this.#active === turn) {
+      this.#log('tool', `${call.name} · ${receipt}`);
+      this.#emit();
+    }
     return receipt;
   }
 
@@ -301,6 +315,10 @@ export class PetRuntime {
 
 function describeTouches({ tap, drag }) {
   return [tap ? `触碰了小小轩 ${tap} 次` : '', drag ? `拖动了小小轩 ${drag} 次` : ''].filter(Boolean).join('、');
+}
+
+function motionReply(result) {
+  return result?.message || (result === true || result?.ok ? '桌宠已接到动作指令。' : '桌宠现在无法执行这个动作。');
 }
 
 function restoredRows(value, convert, limit, newestFirst = false) {
