@@ -1,33 +1,93 @@
 const byId = id => document.getElementById(id);
 const bridge = window.pet;
 const view = new URL(location.href).searchParams.get('view');
-const mountFigure = host => host.append(byId('figure').content.cloneNode(true));
+function mountFigure(host, kind = 'operator') {
+  if (host.dataset.figure === kind) return;
+  const template = byId(kind === 'robot' ? 'figure' : 'operator-figure');
+  host.replaceChildren(template.content.cloneNode(true));
+  host.dataset.figure = kind;
+}
 
 if (view === 'pet') {
   document.body.classList.add('transparent');
   byId('pet-view').hidden = false;
   const target = byId('pet-target');
   const button = byId('pet-touch');
+  const grip = byId('pet-grip');
   mountFigure(button);
   let interactive = false;
+  let heldPointer;
+  let pettingTimer;
   function setPointer(over) {
     if (over === interactive) return;
     interactive = over;
     void bridge.pointer(over);
   }
   document.addEventListener('mousemove', event => {
+    if (heldPointer !== undefined) return;
     const bounds = target.getBoundingClientRect();
     setPointer(event.clientX >= bounds.left && event.clientX < bounds.right &&
       event.clientY >= bounds.top && event.clientY < bounds.bottom);
   });
-  document.documentElement.addEventListener('mouseleave', () => setPointer(false));
+  document.documentElement.addEventListener('mouseleave', () => {
+    if (heldPointer === undefined) setPointer(false);
+  });
+  button.addEventListener('pointerenter', () => {
+    clearTimeout(pettingTimer);
+    pettingTimer = setTimeout(() => { void bridge.petting(); }, 180);
+  });
+  button.addEventListener('pointerleave', () => clearTimeout(pettingTimer));
   button.addEventListener('click', () => {
-    button.classList.remove('poked');
-    requestAnimationFrame(() => button.classList.add('poked'));
     void bridge.touch();
   });
+  button.addEventListener('dblclick', () => { void bridge.open(); });
+  grip.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || heldPointer !== undefined) return;
+    heldPointer = event.pointerId;
+    grip.setPointerCapture(heldPointer);
+    void bridge.drag(true);
+  });
+  function releasePet(event) {
+    if (heldPointer !== event.pointerId) return;
+    heldPointer = undefined;
+    interactive = false;
+    void bridge.drag(false, event.type !== 'pointerup');
+  }
+  window.addEventListener('pointerup', releasePet, true);
+  window.addEventListener('pointercancel', releasePet, true);
+  grip.addEventListener('lostpointercapture', releasePet);
+  window.addEventListener('pointermove', event => {
+    if (heldPointer === event.pointerId && event.buttons === 0) releasePet(event);
+  }, true);
   byId('pet-open').addEventListener('click', () => { void bridge.open(); });
-  const showState = state => { target.classList.toggle('busy', state.active); };
+  let lastPose = -1;
+  const showPose = pose => {
+    if (!pose || pose.serial <= lastPose) return;
+    lastPose = pose.serial;
+    if (target.dataset.pose === pose.name) {
+      for (const animation of target.getAnimations({ subtree: true })) animation.currentTime = 0;
+    }
+    target.dataset.pose = pose.name;
+    target.dataset.facing = pose.direction < 0 ? 'left' : 'right';
+  };
+  const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+  let motionMode = 'system';
+  function displayMotionPreference() {
+    target.toggleAttribute('data-reduced', motionMode === 'reduced' || (motionMode === 'system' && reducedMotion.matches));
+  }
+  const showState = state => {
+    mountFigure(button, state.preferences?.figure);
+    motionMode = state.preferences?.motionMode || 'system';
+    displayMotionPreference();
+    showPose(state.petPose);
+  };
+  const sendMotionPreference = () => {
+    displayMotionPreference();
+    void bridge.reducedMotion(reducedMotion.matches);
+  };
+  reducedMotion.addEventListener('change', sendMotionPreference);
+  sendMotionPreference();
+  bridge.onPetPose(showPose);
   bridge.onState(showState);
   void bridge.state().then(showState);
 } else if (view === 'bubble') {
@@ -226,7 +286,13 @@ if (view === 'pet') {
       urlField.value = connection.url;
     }
     tokenField.placeholder = connection.hasToken ? '已保存 · 留空沿用' : '填写服务端令牌';
-    const { gaming, narration, liveReply, voiceHotkey, screenRead } = state.preferences;
+    const { gaming, narration, liveReply, voiceHotkey, screenRead, patrol, figure, motionMode } = state.preferences;
+    mountFigure(byId('avatar'), figure);
+    mountFigure(byId('hero'), figure);
+    byId('pref-figure').value = figure || 'operator';
+    byId('pref-patrol').checked = patrol !== false;
+    byId('pref-motion-mode').value = motionMode || 'system';
+    byId('play-pet-action').disabled = gaming;
     byId('pref-gaming').checked = gaming;
     byId('pref-narration').checked = narration;
     byId('pref-narration').disabled = !state.speech.tts;
@@ -414,7 +480,7 @@ if (view === 'pet') {
   });
   for (const [id, field] of [
     ['pref-gaming', 'gaming'], ['pref-narration', 'narration'], ['pref-live-reply', 'liveReply'],
-    ['pref-voice-hotkey', 'voiceHotkey'], ['pref-screen-read', 'screenRead'],
+    ['pref-voice-hotkey', 'voiceHotkey'], ['pref-screen-read', 'screenRead'], ['pref-patrol', 'patrol'],
   ]) {
     byId(id).addEventListener('change', async event => {
       const checkbox = event.currentTarget;
@@ -426,6 +492,24 @@ if (view === 'pet') {
       }
     });
   }
+  for (const [id, field, fallback] of [['pref-figure', 'figure', 'operator'], ['pref-motion-mode', 'motionMode', 'system']]) {
+    const setting = byId(id);
+    setting.addEventListener('change', async () => {
+      const result = await bridge.preferences({ [field]: setting.value });
+      if (result.ok) return;
+      setting.value = latest?.preferences[field] || fallback;
+      byId('pet-action-status').textContent = result.message;
+    });
+  }
+  byId('play-pet-action').addEventListener('click', async () => {
+    const selection = byId('pet-action').value;
+    const action = selection === 'boost' ? { type: 'dash' } :
+      ['left', 'center', 'right'].includes(selection) ?
+        { type: 'move', to: selection, mode: selection === 'center' ? 'run' : 'walk' } :
+        { type: 'act', actions: [selection] };
+    const accepted = await bridge.motion(action);
+    byId('pet-action-status').textContent = accepted ? '' : '桌宠当前无法执行这个动作。';
+  });
   byId('live-form').addEventListener('submit', async event => {
     event.preventDefault();
     const fields = { appId: byId('live-app-id').value, key: byId('live-key').value,

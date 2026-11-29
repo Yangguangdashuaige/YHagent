@@ -42,6 +42,41 @@ test('duplicate tool calls reuse their receipt without replacing the shown detai
   assert.equal(state.events.filter(event => event.kind === 'duplicate').length, 1);
 });
 
+test('desktop gestures execute once in a user turn and never from a live comment', async () => {
+  const actions = [];
+  const receipts = [];
+  const runtime = new PetRuntime(async ({ onTool }) => {
+    const call = { id: 'salute', name: 'pet_act', arguments: '{"actions":["salute"]}' };
+    receipts.push(onTool(call), onTool(call));
+    return '在。';
+  }, () => {}, {}, { motion: action => { actions.push(action); return true; } });
+  runtime.submit('敬个礼');
+  await Promise.resolve();
+  runtime.observeLive({ name: '观众', text: '小小轩敬个礼' });
+  await Promise.resolve();
+  assert.deepEqual(actions, [{ type: 'act', actions: ['salute'] }]);
+  assert.equal(receipts[0], receipts[1]);
+  assert.match(receipts[2], /未执行/);
+});
+
+test('voice and live replies get separate delivery guidance and only user turns get motion tools', async () => {
+  const requests = [];
+  const adapter = connectYHagent({ url: 'http://127.0.0.1:8080', allowMotion: () => true }, async (_url, init) => {
+    requests.push(JSON.parse(init.body));
+    return new Response('data: {"choices":[{"delta":{"content":"在呢。"},"finish_reason":"stop"}]}\n\n', {
+      headers: { 'Content-Type': 'text/event-stream' },
+    });
+  });
+  const common = { text: '小小轩，在吗？', history: [], signal: new AbortController().signal, onText: () => {} };
+  await adapter({ ...common, source: 'user', spoken: true });
+  await adapter({ ...common, source: 'live' });
+  assert.match(requests[0].messages[0].content, /来自语音/);
+  assert.match(requests[1].messages[0].content, /来自直播弹幕/);
+  assert.ok(requests[0].tools.some(tool => tool.function.name === 'pet_act'));
+  assert.ok(!requests[1].tools.some(tool => tool.function.name === 'pet_act'));
+  assert.equal(requests[0].messages.at(-1).content, common.text);
+});
+
 test('clicks and a drag separated by normal pauses still produce one turn', t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const inputs = [];

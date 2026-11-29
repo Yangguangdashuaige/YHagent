@@ -85,7 +85,7 @@ func dailyPriceReply(maps []deltaapi.DailyKeyPrices, question string) (string, s
 	if len(samples) == 0 {
 		return "", ""
 	}
-	return "预测低价：" + strings.Join(samples, "；") + "。", details.String()
+	return "按今天的低价预测，" + strings.Join(samples, "。") + "。", details.String()
 }
 
 func withDailyDetails(arguments, script, details string) string {

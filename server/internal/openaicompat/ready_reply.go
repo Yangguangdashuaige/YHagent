@@ -69,7 +69,7 @@ func readyArguments(arguments string, plan *deltaapi.ReadyPlan, target int, with
 		}
 	}
 	details.WriteString("\n\n来源：实时战备配装工具。实际挂单价格可能变动。")
-	script := fmt.Sprintf("这样配：%s。战备 %d，预计花 %d 哈夫币。", strings.Join(items, "，"), plan.Value, plan.Price)
+	script := fmt.Sprintf("%s。这套能到 %d 战备，预计花 %d 哈夫币。", strings.Join(items, "，"), plan.Value, plan.Price)
 	fields["script"], _ = json.Marshal(petScriptText.Replace(script))
 	if withDetails {
 		fields["details"], _ = json.Marshal(details.String())

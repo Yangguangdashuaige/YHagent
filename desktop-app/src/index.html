@@ -5,6 +5,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src blob:; connect-src 'none'; object-src 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="figure.css">
   <script defer src="voice-ui.js"></script>
   <script defer src="typewriter.js"></script>
   <script defer src="renderer.js"></script>
@@ -14,11 +15,30 @@
   <template id="figure">
     <span class="figure" aria-hidden="true"><i class="antenna"></i><i class="body"></i><i class="ear left"></i><i class="ear right"></i><i class="helmet"><i class="visor"><i></i><i></i></i></i><i class="feet"></i></span>
   </template>
+  <template id="operator-figure">
+    <span class="figure operator" aria-hidden="true">
+      <span class="operator-pack"><i></i><i></i></span>
+      <span class="operator-leg operator-leg-back"><i></i></span>
+      <span class="operator-leg operator-leg-front"><i></i></span>
+      <span class="operator-arm operator-arm-back"><i></i></span>
+      <span class="operator-torso"><i></i></span>
+      <span class="operator-scarf"></span>
+      <span class="operator-head">
+        <i class="operator-face"><i></i></i>
+        <i class="operator-shell"></i><i class="operator-brim"></i>
+        <i class="operator-glass"><i></i><i></i></i>
+        <i class="operator-radio"></i>
+      </span>
+      <span class="operator-arm operator-arm-front"><i></i></span>
+    </span>
+  </template>
   <main id="pet-view" hidden>
-    <div id="pet-target" class="pet-target">
+    <div id="pet-target" class="pet-target" data-pose="idle" data-facing="right">
+      <span class="pet-ground" aria-hidden="true"></span>
+      <span class="pet-effect" aria-hidden="true"><i></i><i></i><i></i></span>
       <button id="pet-touch" class="pet-open" type="button" aria-label="触碰小小轩"></button>
       <div class="pet-controls">
-        <span class="grip" title="拖动小小轩"><i></i><i></i><i></i></span>
+        <span id="pet-grip" class="grip" title="按住拖动，快速松手可抛出"><i></i><i></i><i></i></span>
         <button id="pet-open" class="open-chat" type="button" aria-label="打开会话" title="打开会话">···</button>
       </div>
     </div>
@@ -102,6 +122,23 @@
       </form>
       <p id="settings-status" class="secondary" role="status"></p>
       <h3>桌宠行为</h3>
+      <div class="control-row appearance-row">
+        <label for="pref-figure">形象</label>
+        <select id="pref-figure"><option value="operator">疾风突击手</option><option value="robot">暮紫机器人</option></select>
+      </div>
+      <label class="check"><input id="pref-patrol" type="checkbox">沿任务栏巡逻，空闲时自行活动</label>
+      <div class="control-row appearance-row">
+        <label for="pref-motion-mode">动态效果</label>
+        <select id="pref-motion-mode"><option value="system">跟随系统</option><option value="full">完整动态</option><option value="reduced">减少动态</option></select>
+      </div>
+      <div class="control-row appearance-row">
+        <select id="pet-action" aria-label="桌宠动作">
+          <optgroup label="移动"><option value="left">向左走</option><option value="right">向右走</option><option value="center">跑到中央</option><option value="boost">推进冲刺</option></optgroup>
+          <optgroup label="动作"><option value="salute" selected>敬礼</option><option value="wave">招手</option><option value="look">张望</option><option value="jump">跳起</option><option value="spin">转圈</option><option value="sit">坐下</option><option value="sleep">打盹</option><option value="stand">起身</option><option value="dance">跳舞</option></optgroup>
+        </select>
+        <button id="play-pet-action" type="button">播放动作</button>
+      </div>
+      <p id="pet-action-status" class="secondary" role="status"></p>
       <label class="check"><input id="pref-narration" type="checkbox">离线播报回复</label>
       <p id="speech-model-status" class="secondary"></p>
       <label class="check"><input id="pref-voice-hotkey" type="checkbox">启用全局按键说话</label>

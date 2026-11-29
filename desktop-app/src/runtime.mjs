@@ -14,6 +14,7 @@ export class PetRuntime {
   #gesture;
   #queuedTouches = { tap: 0, drag: 0 };
   #readScreen;
+  #motion;
   #liveNotes = [];
   #sequence = 0;
   #messages = [];
@@ -24,6 +25,7 @@ export class PetRuntime {
     this.#adapter = adapter;
     this.#notify = notify;
     this.#readScreen = options.readScreen;
+    this.#motion = options.motion;
     this.#messages = restoredRows(saved.messages, row => {
       if (!Number.isSafeInteger(row.id) || !['user', 'assistant'].includes(row.role) || typeof row.text !== 'string') return null;
       const result = { id: row.id, role: row.role, text: row.text.slice(0, 16000) };
@@ -61,13 +63,13 @@ export class PetRuntime {
     return { messages, events, history: this.#history };
   }
 
-  submit(value, image) {
+  submit(value, image, { spoken = false } = {}) {
     const input = typeof value === 'string' ? value.trim().slice(0, 4000) : '';
     const text = input || (image ? '请识别这张截图。' : '');
     if (!text) return;
     this.cancel();
     for (const message of this.#messages) delete message.options;
-    this.#start(text, 'user', { image });
+    this.#start(text, 'user', { image, spoken });
   }
 
   touch(kind = 'tap') {
@@ -157,7 +159,7 @@ export class PetRuntime {
     this.cancel();
   }
 
-  #start(text, source, { interactions, image }) {
+  #start(text, source, { interactions, image, spoken = false }) {
     const id = ++this.#sequence;
     const input = source === 'touch' ? describeTouches(interactions) : (image ? text + '［已附截图］' : text);
     const reply = { id, role: 'assistant', text: '', status: 'running' };
@@ -174,15 +176,17 @@ export class PetRuntime {
     const label = source === 'live' ? '直播互动' : '用户输入';
     this.#log('started', source === 'touch' ? `互动合并 · ${input}` : `${label} · 回合 #${id}`);
     this.#emit();
-    void this.#run(turn, text, context, image, source);
+    void this.#run(turn, text, context, image, source, spoken, interactions);
   }
 
-  async #run(turn, text, context, image, source) {
+  async #run(turn, text, context, image, source, spoken, interactions) {
     try {
       const result = await this.#adapter({
         text,
         image,
         source,
+        spoken,
+        interactions,
         history: this.#history.slice(),
         context,
         signal: turn.controller.signal,
@@ -201,7 +205,7 @@ export class PetRuntime {
         onTool: call => this.#applyTool(turn, call),
       });
       if (this.#active !== turn) return;
-      if (!turn.presented) Object.assign(turn.reply, projectReply(turn.raw || result || '这一轮没有收到可展示的内容。', true));
+      if (!turn.presented) Object.assign(turn.reply, projectReply(turn.raw || result || '这条没收到，重说一遍？', true));
       turn.reply.status = 'done';
       this.#history.push({ role: 'user', content: text });
       const { text: summary, details } = turn.reply;
@@ -237,6 +241,11 @@ export class PetRuntime {
     let args;
     try { args = JSON.parse(call.arguments); } catch { args = null; }
     let receipt = '未执行，工具名称或参数无效。';
+    if (args && turn.source === 'user' && (call.name === 'pet_act' || call.name === 'pet_move_to')) {
+      const action = call.name === 'pet_act' ? { type: 'act', actions: args.actions } :
+        { type: 'move', to: args.to, mode: args.mode };
+      receipt = this.#motion?.(action) ? '桌宠已接到动作指令。' : '当前无法安排该动作。';
+    }
     if (call.name === 'pet_say' && typeof args?.script === 'string') {
       const text = args.script.replace(/【[^】\n]*】|<[a-z][a-z0-9_, -]*>/gi, '').trim().slice(0, 12000);
       const details = typeof args.details === 'string' ? args.details.trim().slice(0, 16000) : '';

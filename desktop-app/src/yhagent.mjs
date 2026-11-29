@@ -1,6 +1,9 @@
 import { setTimeout as delay } from 'node:timers/promises';
+import { gestures } from './pet-motion.mjs';
 
-const SYSTEM = '你是小小轩，三角洲行动桌面助手。用简洁的中文回答并直接流式输出正文。长回答先给包含全部关键结论、数字和条件的简明摘要，再用独立一行 <<<详情>>> 分隔完整说明。查实时游戏数据时使用服务端工具。兼容桌宠工具时，pet_say 的 script 写摘要，details 写完整说明。用 pet_ask 展示需要用户选择的问题。';
+const SYSTEM = `你是小小轩，陪玩家打《三角洲行动》的队友。讲中文，像在队伍语音里交流：实在、机灵，懂烽火、跑刀、卡战备、撤离这些词，但只在贴合当前话题时用。先接住对方正在说的事，给能马上用的结论。遇到失误可以轻一点开玩笑，玩家着急时把下一步说清楚。别套用「您好」「根据您提供的信息」「很高兴为您服务」，也别句句叫干员或说「收到」。
+闲聊可以这样说：「这把没带出来也正常。要不要复盘一下，是路线绕远了还是撤离点没选好？」需要核对实时数据时可以这样说：「你问的是交易行现在的挂单，还是今天的预测低点？我按你要的那种查。」这些只是交流示例，别复述成通用话术。
+先流式输出能单独读懂的正文，把关键结论、数字、适用条件讲全。有必要才另起一行写 <<<详情>>>，随后给步骤和来源。查价、配装、任务等以工具为准，未知就明确说。不要暗示自己看见了没有收到的画面。pet_say 的 script 用作摘要，details 用作完整说明。需要玩家选一个方向时可以用 pet_ask。`;
 const tools = [
   {
     type: 'function',
@@ -40,6 +43,34 @@ const screenTool = {
   },
 };
 
+const motionTools = [
+  {
+    type: 'function',
+    function: {
+      name: 'pet_act',
+      description: '仅在玩家明确要求桌宠表演时使用。按顺序安排最多三个动作。',
+      parameters: {
+        type: 'object', required: ['actions'], additionalProperties: false,
+        properties: { actions: { type: 'array', minItems: 1, maxItems: 3, items: { type: 'string', enum: Object.keys(gestures) } } },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'pet_move_to',
+      description: '仅在玩家明确要求桌宠换位置时使用。沿当前显示器的任务栏上沿移动桌宠。',
+      parameters: {
+        type: 'object', required: ['to'], additionalProperties: false,
+        properties: {
+          to: { type: 'string', enum: ['left', 'center', 'right'] },
+          mode: { type: 'string', enum: ['walk', 'run', 'boost'] },
+        },
+      },
+    },
+  },
+];
+
 export function normalizeEndpoint(value) {
   let url;
   try { url = new URL(value.trim()); } catch { throw new Error('请输入完整的 HTTP 或 HTTPS 服务地址。'); }
@@ -67,11 +98,16 @@ export async function checkYHagent({ url, token }, request = fetch) {
   return first.id;
 }
 
-export function connectYHagent({ url, token, model = 'yhagent', allowScreen = () => false }, request = fetch) {
+export function connectYHagent({ url, token, model = 'yhagent', allowScreen = () => false, allowMotion = () => false }, request = fetch) {
   const endpoint = normalizeEndpoint(url) + '/chat/completions';
-  return async ({ text, image, source, history, context, signal, onText, onReset, onTool }) => {
+  return async ({ text, image, source, spoken, history, context, signal, onText, onReset, onTool }) => {
     const prompt = context ? `${text}\n\n桌宠补充事件：${context}` : text;
-    const start = picture => [{ role: 'system', content: SYSTEM }, ...history, {
+    const channel = source === 'live' ? '本轮来自直播弹幕。接住观众的问题，答案要让第一次听到的人也能听懂。' :
+      spoken ? '本轮来自语音。像在连麦中说话，优先短句，别在播报摘要里塞表格、网址或格式符号。' :
+      '本轮来自聊天栏。自然说话，明细有多项时每项另起一行。';
+    const acts = source === 'user' && allowMotion() ? motionTools : [];
+    const bodyCue = acts.length ? '\n玩家明确要你敬礼、跳舞或换位置时，调用桌宠动作工具。动作已接单时自然回应一句。' : '';
+    const start = picture => [{ role: 'system', content: SYSTEM + '\n' + channel + bodyCue }, ...history, {
       role: 'user',
       content: picture ? [{ type: 'text', text: prompt }, { type: 'image_url', image_url: { url: picture } }] : prompt,
     }];
@@ -87,7 +123,10 @@ export function connectYHagent({ url, token, model = 'yhagent', allowScreen = ()
           'Content-Type': 'application/json',
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-        body: JSON.stringify({ model, messages, tools: allowCapture ? [...tools, screenTool] : tools, stream: true, desktop_stream_reply: true }),
+        body: JSON.stringify({
+          model, messages, tools: [...tools, ...acts, ...(allowCapture ? [screenTool] : [])],
+          stream: true, desktop_stream_reply: true,
+        }),
         signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]),
       });
       if (!response.ok) {
@@ -182,10 +221,14 @@ async function* readSSE(body) {
   }
 }
 
-export async function demoAdapter({ text, source, signal, onText, onTool }) {
+export async function demoAdapter({ text, source, interactions, signal, onText, onTool }) {
   if (source === 'touch') {
     await delay(200, undefined, { signal });
-    await onTool({ id: 'touch', name: 'pet_say', arguments: JSON.stringify({ script: '收到。小小轩在这儿。' }) });
+    const lines = interactions?.drag ? ['落地了，站得稳。', '这次落点不错。'] :
+      interactions?.tap > 1 ? ['好好好，在呢。要出发了？', '点这么急，下一把开了？'] :
+        ['我在。下一把打哪张图？', '在呢。你继续，我帮你盯着问题。', '还没走远呢。准备开一把？'];
+    const script = lines[Math.floor(Math.random() * lines.length)];
+    await onTool({ id: 'touch', name: 'pet_say', arguments: JSON.stringify({ script }) });
     return;
   }
   if (text.includes('给我几个选项')) {
@@ -195,7 +238,8 @@ export async function demoAdapter({ text, source, signal, onText, onTool }) {
     });
     return;
   }
-  const reply = '这是本地演示。你可以在我回复时发一条新消息来打断，也可以输入「给我几个选项」查看交互。连接 YHagent 后就能查询游戏数据。';
+  const reply = /^(你好|在吗|哈喽|嗨|早安|晚上好)[？?！!。 ]*$/.test(text) ?
+    '在呢。今天想稳稳撤一把，还是想去碰碰运气？' : '我还没连上 YHagent，交易行和战备数据得等连上再查。先试试说「给我几个选项」？';
   for (const character of reply) {
     await delay(45, undefined, { signal });
     onText(character);

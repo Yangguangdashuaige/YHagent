@@ -12,11 +12,18 @@ import { ConversationJournal } from './journal.mjs';
 import { allowsAudioPermission, DEFAULT_VOICE_BINDING, describeVoiceBinding, normalizeVoiceBinding, voiceTransitions, windowsVoiceChord } from './voice-hotkey.mjs';
 import { VoiceTranscript } from './transcript.mjs';
 import { bubbleSize, placeBubble } from './bubble-placement.mjs';
+import { PetMotion } from './pet-motion.mjs';
 
 const html = fileURLToPath(new URL('./index.html', import.meta.url));
 const preload = fileURLToPath(new URL('./preload.cjs', import.meta.url));
 const icon = fileURLToPath(new URL('./mark.png', import.meta.url));
 let pet;
+let motion;
+let motionTimer;
+let systemReducedMotion = false;
+let motionContext;
+let draggingPet = false;
+let lastPetting = 0;
 let panel;
 let bubble;
 let bubbleAnchor;
@@ -67,7 +74,9 @@ function displayState(snapshot = runtime.snapshot()) {
     ...snapshot,
     connection: { url: config.url, connected: Boolean(config.url), hasToken: Boolean(config.token) },
     preferences: { gaming: config.gaming, narration: config.narration, liveReply: config.liveReply,
-      voiceHotkey: config.voiceHotkey, screenRead: config.screenRead },
+      voiceHotkey: config.voiceHotkey, screenRead: config.screenRead, figure: config.figure,
+      patrol: config.patrol, motionMode: config.motionMode },
+    petPose: motion?.pose,
     voiceHotkey: { label: describeVoiceBinding(config.voiceBinding), supported: process.platform === 'win32', error: voiceHotkeyError },
     voicePreview: transcript.snapshot(),
     speech: availableSpeech(modelsDir),
@@ -93,6 +102,7 @@ function narration(reply) {
 
 function publish(snapshot) {
   const state = displayState(snapshot);
+  motionContext = state;
   if (!state.active) journal?.remember(config.url, runtime.archive());
   for (const window of [pet, panel, bubble]) {
     if (window && !window.isDestroyed()) window.webContents.send('pet:update', state);
@@ -145,13 +155,16 @@ async function loadSettings() {
   }
   return { url, token, live: storedLive, gaming: stored.gaming === true,
     narration: stored.narration === true, liveReply: stored.liveReply === true,
+    figure: stored.figure === 'robot' ? 'robot' : 'operator', patrol: stored.patrol !== false,
+    motionMode: ['full', 'reduced'].includes(stored.motionMode) ? stored.motionMode : 'system',
     voiceHotkey: stored.voiceHotkey === true, screenRead: stored.screenRead === true,
     voiceBinding: normalizeVoiceBinding(stored.voiceBinding) ?? DEFAULT_VOICE_BINDING };
 }
 
 async function storeSettings(next) {
   const stored = { url: next.url, gaming: next.gaming, narration: next.narration, liveReply: next.liveReply,
-    voiceHotkey: next.voiceHotkey, screenRead: next.screenRead, voiceBinding: next.voiceBinding };
+    voiceHotkey: next.voiceHotkey, screenRead: next.screenRead, voiceBinding: next.voiceBinding,
+    figure: next.figure, patrol: next.patrol, motionMode: next.motionMode };
   if (next.token || next.live) {
     if (!safeStorage.isEncryptionAvailable()) throw new Error('系统凭据存储暂时不可用。');
     if (next.token) stored.token = safeStorage.encryptString(next.token).toString('base64');
@@ -210,7 +223,13 @@ function snapBubble() {
 }
 
 function onlineAdapter() {
-  return config.url ? connectYHagent({ ...config, allowScreen: () => config.screenRead && !config.gaming }) : demoAdapter;
+  if (!config.url) return demoAdapter;
+  const online = connectYHagent({
+    ...config,
+    allowScreen: () => config.screenRead && !config.gaming,
+    allowMotion: canMovePet,
+  });
+  return input => input.source === 'touch' ? demoAdapter(input) : online(input);
 }
 
 async function screenImage(display, signal) {
@@ -279,9 +298,36 @@ function createWindows() {
   pet.setIgnoreMouseEvents(true, { forward: true });
   bubble.setIgnoreMouseEvents(true);
   snapBubble();
-  pet.on('move', () => { snapPanel(); snapBubble(); });
-  pet.on('moved', () => { if (!config.gaming && pet.isVisible()) runtime.touch('drag'); });
-  pet.once('ready-to-show', () => { if (!config.gaming) pet.showInactive(); });
+  motion = new PetMotion({
+    bounds: () => pet.getBounds(),
+    area: bounds => screen.getDisplayMatching(bounds).workArea,
+    cursor: () => screen.getCursorScreenPoint(),
+    moveWindow: (x, y) => {
+      pet.setPosition(x, y);
+      if (bubble.isVisible()) snapBubble();
+    },
+    showPose: pose => pet.webContents.send('pet:pose', pose),
+    onDrag: () => runtime.touch('drag'),
+  });
+  const fitPets = () => {
+    if (quitting || pet.isDestroyed()) return;
+    motion.fit();
+    if (bubble.isVisible()) snapBubble();
+  };
+  screen.on('display-metrics-changed', fitPets);
+  screen.on('display-removed', fitPets);
+  pet.on('closed', () => {
+    clearInterval(motionTimer);
+    screen.off('display-metrics-changed', fitPets);
+    screen.off('display-removed', fitPets);
+  });
+  motionTimer = setInterval(updatePetMotion, 35);
+  motionTimer.unref();
+  pet.once('ready-to-show', () => {
+    if (config.gaming) return;
+    motion.enter(performance.now(), reducePetMotion());
+    pet.showInactive();
+  });
   panel.on('close', event => {
     if (!quitting) {
       event.preventDefault();
@@ -307,6 +353,37 @@ function createWindows() {
   void bubble.loadFile(html, { query: { view: 'bubble' } });
 }
 
+function canMovePet() {
+  return pet && !pet.isDestroyed() && pet.isVisible() && !config.gaming && !capturing && !quitting;
+}
+
+function reducePetMotion() {
+  return config.motionMode === 'reduced' || (config.motionMode === 'system' && systemReducedMotion);
+}
+
+function updatePetMotion() {
+  const voice = motionContext?.voicePreview;
+  const reply = motionContext?.messages.at(-1);
+  const talking = bubble.isVisible() || (motionContext?.active && Boolean(reply?.text));
+  const pose = voice ? 'listen' : talking ? 'talk' : motionContext?.active ? 'thinking' : undefined;
+  const enabled = Boolean(canMovePet());
+  if (!enabled && draggingPet) {
+    draggingPet = false;
+    pet.setIgnoreMouseEvents(true, { forward: true });
+  }
+  motion.tick(performance.now(), {
+    enabled, roam: config.patrol, quiet: Boolean(pose || panel.isVisible()), pose, reduced: reducePetMotion(),
+  });
+}
+
+function requestPetMotion(action) {
+  if (!canMovePet() || draggingPet) return false;
+  const now = performance.now();
+  if (action?.type === 'dash') return motion.dash(now, reducePetMotion());
+  if (action?.type === 'move') return motion.move(now, action.to, action.mode, reducePetMotion());
+  return action?.type === 'act' && motion.act(now, action.actions);
+}
+
 function configureVoiceHotkey() {
   clearInterval(voiceTimer);
   voiceTimer = undefined;
@@ -329,6 +406,8 @@ function configureVoiceHotkey() {
 function configureTray() {
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: '打开会话', enabled: !config.gaming, click: openPanel },
+    { label: '沿任务栏巡逻', type: 'checkbox', enabled: !config.gaming, checked: config.patrol,
+      click: item => { void serialize(() => setPreferences({ patrol: item.checked })); } },
     { label: '游戏免打扰', type: 'checkbox', checked: config.gaming,
       click: item => { void serialize(() => setPreferences({ gaming: item.checked })); } },
     { label: '退出小小轩', click: () => app.quit() },
@@ -343,15 +422,18 @@ function configureTray() {
 
 async function setPreferences(input) {
   const next = { ...config };
-  for (const field of ['gaming', 'narration', 'liveReply', 'voiceHotkey', 'screenRead']) {
+  for (const field of ['gaming', 'narration', 'liveReply', 'voiceHotkey', 'screenRead', 'patrol']) {
     if (typeof input?.[field] === 'boolean') next[field] = input[field];
   }
+  if (input?.figure === 'operator' || input?.figure === 'robot') next.figure = input.figure;
+  if (['system', 'full', 'reduced'].includes(input?.motionMode)) next.motionMode = input.motionMode;
   if (input && Object.hasOwn(input, 'voiceBinding')) {
     next.voiceBinding = input.voiceBinding === null ? DEFAULT_VOICE_BINDING : normalizeVoiceBinding(input.voiceBinding);
     if (!next.voiceBinding) throw new Error('请选择字母、数字、功能键或常用按键。');
   }
   const gamingChanged = next.gaming !== config.gaming;
   const narrationChanged = next.narration !== config.narration;
+  const patrolChanged = next.patrol !== config.patrol;
   const hotkeyChanged = next.voiceHotkey !== config.voiceHotkey || next.voiceBinding !== config.voiceBinding;
   await storeSettings(next);
   if (gamingChanged) {
@@ -364,7 +446,7 @@ async function setPreferences(input) {
       pet.showInactive();
     }
   }
-  if (gamingChanged || hotkeyChanged) configureTray();
+  if (gamingChanged || hotkeyChanged || patrolChanged) configureTray();
   if (gamingChanged || hotkeyChanged) configureVoiceHotkey();
   if (config.gaming || !config.narration) stopNarration();
   if (narrationChanged && config.narration) voiceReply = runtime.snapshot().messages.at(-1)?.id;
@@ -390,8 +472,33 @@ function bindIpc() {
   bind('state', ['pet', 'panel', 'bubble'], () => displayState());
   bind('bubble-anchor', ['bubble'], () => bubbleAnchor);
   bind('open', ['pet'], openPanel);
-  bind('pointer', ['pet'], over => pet.setIgnoreMouseEvents(over !== true, { forward: true }));
-  bind('touch', ['pet'], () => { if (!config.gaming) runtime.touch(); });
+  bind('pointer', ['pet'], over => {
+    if (!draggingPet) pet.setIgnoreMouseEvents(over !== true, { forward: true });
+  });
+  bind('touch', ['pet'], () => {
+    if (!canMovePet() || draggingPet) return;
+    motion.act(performance.now(), ['hop']);
+    runtime.touch();
+  });
+  bind('petting', ['pet'], () => {
+    const now = performance.now();
+    if (!canMovePet() || draggingPet || motionContext?.active || motionContext?.voicePreview ||
+        now - lastPetting < 1800) return;
+    lastPetting = now;
+    if (!bubble.isVisible()) motion.act(now, ['happy']);
+  });
+  bind('drag', ['pet'], (active, cancelled) => {
+    if (active === true && canMovePet() && !draggingPet) {
+      draggingPet = true;
+      motion.beginDrag(performance.now());
+    } else if (active === false && draggingPet) {
+      draggingPet = false;
+      motion.endDrag(performance.now(), reducePetMotion(), cancelled === true);
+      pet.setIgnoreMouseEvents(true, { forward: true });
+    }
+  });
+  bind('reduced-motion', ['pet'], value => { systemReducedMotion = value === true; });
+  bind('motion', ['panel'], requestPetMotion);
   bind('close', ['panel'], () => panel.hide());
   bind('send', ['panel'], text => {
     if (config.gaming) return;
@@ -433,7 +540,7 @@ function bindIpc() {
       if (!result || config.gaming) throw new Error('录音已取消。');
       const { text, source } = result;
       if (text && source === 'shortcut' && config.voiceHotkey) {
-        runtime.submit(text);
+        runtime.submit(text, undefined, { spoken: true });
         transcriptTimer = setTimeout(() => transcript.cancel(id), 1200);
         return { ok: true, text, sent: true };
       }
@@ -471,6 +578,7 @@ app.on('before-quit', event => {
   quitting = true;
   clearTimeout(bubbleTimer);
   clearInterval(voiceTimer);
+  clearInterval(motionTimer);
   clearTimeout(transcriptTimer);
   runtime?.dispose();
   stopNarration();
@@ -492,7 +600,9 @@ if (!app.requestSingleInstanceLock()) {
     journal = new ConversationJournal(join(app.getPath('userData'), 'conversation.json'));
     const saved = await journal.load();
     if (saved.scope !== config.url) saved.history = [];
-    runtime = new PetRuntime(onlineAdapter(), publish, saved, { readScreen: readScreenForAgent });
+    runtime = new PetRuntime(onlineAdapter(), publish, saved, {
+      readScreen: readScreenForAgent, motion: requestPetMotion,
+    });
     voiceReply = overlayReply = runtime.snapshot().messages.at(-1)?.id;
     bindIpc();
     createWindows();
