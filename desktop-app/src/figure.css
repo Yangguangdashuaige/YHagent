@@ -155,6 +155,15 @@
 }
 @keyframes operator-boost { to { transform: translate(3px, 1px); } }
 
+.operator-rig {
+  display: none;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.pet-target[data-rig] .operator { background-image: none; animation: none; }
+.pet-target[data-rig] .operator-rig { display: block; }
+
 .pet-target[data-reduced] *,
 .pet-target[data-reduced] *::after,
 .pet-target[data-reduced] *::before { animation: none !important; }

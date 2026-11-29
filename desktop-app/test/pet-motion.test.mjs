@@ -75,6 +75,27 @@ test('drag release tosses across the active work area, lands and reports a singl
   assert.equal(drags(), 1);
 });
 
+test('a short press stays a tap and crossing the grab threshold retains the original offset', () => {
+  const { motion, bounds, cursor, drags } = simulate();
+  motion.tick(0, normal);
+  Object.assign(cursor, { x: 558, y: 595 });
+  motion.beginDrag(10, 5);
+  Object.assign(cursor, { x: 560, y: 597 });
+  motion.tick(26, normal);
+  assert.equal(motion.endDrag(27, false), false);
+  assert.equal(motion.pose.name, 'idle');
+  assert.equal(bounds.x, 500);
+  assert.equal(drags(), 0);
+
+  motion.beginDrag(40, 5);
+  Object.assign(cursor, { x: 577, y: 569 });
+  motion.tick(56, normal);
+  assert.equal(motion.pose.name, 'held');
+  assert.deepEqual({ x: bounds.x, y: bounds.y }, { x: 517, y: 514 });
+  assert.equal(motion.endDrag(63, false), true);
+  assert.equal(drags(), 1);
+});
+
 test('actions queue in order, validate projected names and stop when hidden', () => {
   const { motion, poses } = simulate();
   motion.tick(0, normal);

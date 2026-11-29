@@ -9,7 +9,7 @@ import { availableSpeech, OfflineSpeech } from './speech.mjs';
 import { BilibiliLive, credentials } from './bilibili.mjs';
 import { ObsOverlay } from './overlay.mjs';
 import { ConversationJournal } from './journal.mjs';
-import { allowsAudioPermission, DEFAULT_VOICE_BINDING, describeVoiceBinding, normalizeVoiceBinding, voiceTransitions, windowsVoiceChord } from './voice-hotkey.mjs';
+import { allowsAudioPermission, DEFAULT_VOICE_BINDING, describeVoiceBinding, normalizeVoiceBinding, voiceTransitions, windowsMouseDown, windowsVoiceChord } from './voice-hotkey.mjs';
 import { VoiceTranscript } from './transcript.mjs';
 import { bubbleSize, placeBubble } from './bubble-placement.mjs';
 import { PetMotion } from './pet-motion.mjs';
@@ -22,7 +22,10 @@ let motion;
 let motionTimer;
 let systemReducedMotion = false;
 let motionContext;
-let draggingPet = false;
+let draggingPet;
+let petPointerRegion;
+let petAcceptsPointer = false;
+let lastPetTap;
 let lastPetting = 0;
 let panel;
 let bubble;
@@ -321,7 +324,7 @@ function createWindows() {
     screen.off('display-metrics-changed', fitPets);
     screen.off('display-removed', fitPets);
   });
-  motionTimer = setInterval(updatePetMotion, 35);
+  motionTimer = setInterval(updatePetMotion, 16);
   motionTimer.unref();
   pet.once('ready-to-show', () => {
     if (config.gaming) return;
@@ -361,19 +364,71 @@ function reducePetMotion() {
   return config.motionMode === 'reduced' || (config.motionMode === 'system' && systemReducedMotion);
 }
 
+function syncPetPointer(enabled) {
+  let hit = Boolean(draggingPet);
+  if (enabled && !hit && petPointerRegion) {
+    const bounds = pet.getBounds();
+    const cursor = screen.getCursorScreenPoint();
+    const { x, y, width, height } = petPointerRegion;
+    const localX = cursor.x - bounds.x;
+    const localY = cursor.y - bounds.y;
+    hit = localX >= x && localX < x + width && localY >= y && localY < y + height;
+  }
+  if (hit === petAcceptsPointer) return;
+  petAcceptsPointer = hit;
+  pet.setIgnoreMouseEvents(!hit, { forward: true });
+}
+
+function touchPet() {
+  if (!canMovePet() || draggingPet) return;
+  motion.act(performance.now(), ['hop']);
+  runtime.touch();
+}
+
+function finishPetDrag(now, cancelled, notify = false) {
+  const press = draggingPet;
+  if (!press) return;
+  draggingPet = undefined;
+  const moved = motion.endDrag(now, reducePetMotion(), cancelled);
+  if (notify) pet.webContents.send('pet:drag-ended');
+  syncPetPointer(Boolean(canMovePet()));
+  if (cancelled || moved || press.from !== 'body') {
+    lastPetTap = undefined;
+    return;
+  }
+  const point = screen.getCursorScreenPoint();
+  touchPet();
+  if (lastPetTap && now - lastPetTap.now < 360 && Math.hypot(point.x - lastPetTap.x, point.y - lastPetTap.y) < 8) {
+    lastPetTap = undefined;
+    openPanel();
+  } else {
+    lastPetTap = { ...point, now };
+  }
+}
+
 function updatePetMotion() {
   const voice = motionContext?.voicePreview;
   const reply = motionContext?.messages.at(-1);
   const talking = bubble.isVisible() || (motionContext?.active && Boolean(reply?.text));
   const pose = voice ? 'listen' : talking ? 'talk' : motionContext?.active ? 'thinking' : undefined;
   const enabled = Boolean(canMovePet());
-  if (!enabled && draggingPet) {
-    draggingPet = false;
-    pet.setIgnoreMouseEvents(true, { forward: true });
+  const now = performance.now();
+  if (draggingPet) {
+    if (!enabled) finishPetDrag(now, true, true);
+    else if (draggingPet.checkNative) {
+      try {
+        if (windowsMouseDown()) draggingPet.releasedAt = undefined;
+        else if (draggingPet.releasedAt === undefined) draggingPet.releasedAt = now;
+        else if (now - draggingPet.releasedAt >= 55) finishPetDrag(now, false, true);
+      } catch {
+        draggingPet.checkNative = false;
+      }
+    }
   }
-  motion.tick(performance.now(), {
+  motion.tick(now, {
     enabled, roam: config.patrol, quiet: Boolean(pose || panel.isVisible()), pose, reduced: reducePetMotion(),
   });
+  syncPetPointer(enabled);
 }
 
 function requestPetMotion(action) {
@@ -470,16 +525,17 @@ function bind(channel, allowed, handler) {
 
 function bindIpc() {
   bind('state', ['pet', 'panel', 'bubble'], () => displayState());
+  bind('operator-texture', ['pet'], () => readFile(new URL('./art/rain-operator/idle.png', import.meta.url), 'base64'));
   bind('bubble-anchor', ['bubble'], () => bubbleAnchor);
   bind('open', ['pet'], openPanel);
-  bind('pointer', ['pet'], over => {
-    if (!draggingPet) pet.setIgnoreMouseEvents(over !== true, { forward: true });
+  bind('pointer-region', ['pet'], region => {
+    const bounds = pet.getBounds();
+    if (!region || !['x', 'y', 'width', 'height'].every(key => Number.isFinite(region[key]) && region[key] >= 0) ||
+        region.x + region.width > bounds.width + 1 || region.y + region.height > bounds.height + 1) return;
+    petPointerRegion = region;
+    syncPetPointer(Boolean(canMovePet()));
   });
-  bind('touch', ['pet'], () => {
-    if (!canMovePet() || draggingPet) return;
-    motion.act(performance.now(), ['hop']);
-    runtime.touch();
-  });
+  bind('touch', ['pet'], touchPet);
   bind('petting', ['pet'], () => {
     const now = performance.now();
     if (!canMovePet() || draggingPet || motionContext?.active || motionContext?.voicePreview ||
@@ -487,14 +543,13 @@ function bindIpc() {
     lastPetting = now;
     if (!bubble.isVisible()) motion.act(now, ['happy']);
   });
-  bind('drag', ['pet'], (active, cancelled) => {
-    if (active === true && canMovePet() && !draggingPet) {
-      draggingPet = true;
-      motion.beginDrag(performance.now());
-    } else if (active === false && draggingPet) {
-      draggingPet = false;
-      motion.endDrag(performance.now(), reducePetMotion(), cancelled === true);
-      pet.setIgnoreMouseEvents(true, { forward: true });
+  bind('drag', ['pet'], (active, from, mouse) => {
+    if (active === true && (from === 'body' || from === 'grip') && canMovePet() && !draggingPet) {
+      draggingPet = { from, checkNative: process.platform === 'win32' && mouse === true };
+      syncPetPointer(true);
+      motion.beginDrag(performance.now(), 5);
+    } else if (active === false) {
+      finishPetDrag(performance.now(), from === true);
     }
   });
   bind('reduced-motion', ['pet'], value => { systemReducedMotion = value === true; });

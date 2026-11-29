@@ -15,54 +15,51 @@ if (view === 'pet') {
   const button = byId('pet-touch');
   const grip = byId('pet-grip');
   mountFigure(button);
+  const updateRig = window.createOperatorRig(target, button, bridge.operatorTexture);
   for (const file of ['walk.png', 'actions.png']) {
     const atlas = new Image();
     atlas.src = 'art/rain-operator/' + file;
     void atlas.decode().catch(() => {});
   }
-  let interactive = false;
   let heldPointer;
   let pettingTimer;
-  function setPointer(over) {
-    if (over === interactive) return;
-    interactive = over;
-    void bridge.pointer(over);
-  }
-  document.addEventListener('mousemove', event => {
-    if (heldPointer !== undefined) return;
-    const bounds = target.getBoundingClientRect();
-    setPointer(event.clientX >= bounds.left && event.clientX < bounds.right &&
-      event.clientY >= bounds.top && event.clientY < bounds.bottom);
-  });
-  document.documentElement.addEventListener('mouseleave', () => {
-    if (heldPointer === undefined) setPointer(false);
-  });
+  new ResizeObserver(() => {
+    const { x, y, width, height } = target.getBoundingClientRect();
+    void bridge.pointerRegion({ x, y, width, height });
+  }).observe(target);
   button.addEventListener('pointerenter', () => {
     clearTimeout(pettingTimer);
-    pettingTimer = setTimeout(() => { void bridge.petting(); }, 180);
+    pettingTimer = setTimeout(() => { if (!heldPointer) void bridge.petting(); }, 180);
   });
   button.addEventListener('pointerleave', () => clearTimeout(pettingTimer));
-  button.addEventListener('click', () => {
-    void bridge.touch();
-  });
-  button.addEventListener('dblclick', () => { void bridge.open(); });
-  grip.addEventListener('pointerdown', event => {
+  button.addEventListener('click', event => { if (event.detail === 0) void bridge.touch(); });
+  function startDrag(event) {
     if (event.button !== 0 || heldPointer !== undefined) return;
-    heldPointer = event.pointerId;
-    grip.setPointerCapture(heldPointer);
-    void bridge.drag(true);
-  });
-  function releasePet(event) {
-    if (heldPointer !== event.pointerId) return;
+    const node = event.currentTarget;
+    heldPointer = { id: event.pointerId, node };
+    node.setPointerCapture(event.pointerId);
+    void bridge.drag(true, node === button ? 'body' : 'grip', event.pointerType === 'mouse');
+  }
+  function forgetPointer() {
+    if (!heldPointer) return;
+    const { node, id } = heldPointer;
     heldPointer = undefined;
-    interactive = false;
-    void bridge.drag(false, event.type !== 'pointerup');
+    if (node.hasPointerCapture(id)) node.releasePointerCapture(id);
+  }
+  function releasePet(event) {
+    if (heldPointer?.id !== event.pointerId) return;
+    forgetPointer();
+    void bridge.drag(false, event.type === 'pointercancel' || event.type === 'lostpointercapture');
+  }
+  for (const node of [button, grip]) {
+    node.addEventListener('pointerdown', startDrag);
+    node.addEventListener('lostpointercapture', releasePet);
   }
   window.addEventListener('pointerup', releasePet, true);
   window.addEventListener('pointercancel', releasePet, true);
-  grip.addEventListener('lostpointercapture', releasePet);
+  bridge.onDragEnded(forgetPointer);
   window.addEventListener('pointermove', event => {
-    if (heldPointer === event.pointerId && event.buttons === 0) releasePet(event);
+    if (heldPointer?.id === event.pointerId && event.buttons === 0) releasePet(event);
   }, true);
   byId('pet-open').addEventListener('click', () => { void bridge.open(); });
   let lastPose = -1;
@@ -74,11 +71,13 @@ if (view === 'pet') {
     }
     target.dataset.pose = pose.name;
     target.dataset.facing = pose.direction < 0 ? 'left' : 'right';
+    updateRig();
   };
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
   let motionMode = 'system';
   function displayMotionPreference() {
     target.toggleAttribute('data-reduced', motionMode === 'reduced' || (motionMode === 'system' && reducedMotion.matches));
+    updateRig();
   }
   const showState = state => {
     mountFigure(button, state.preferences?.figure);

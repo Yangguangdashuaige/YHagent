@@ -3,12 +3,13 @@ const { contextBridge, ipcRenderer } = require('electron');
 const invoke = (method, ...args) => ipcRenderer.invoke('pet:' + method, ...args);
 contextBridge.exposeInMainWorld('pet', {
   state: () => invoke('state'),
+  operatorTexture: () => invoke('operator-texture'),
   bubbleAnchor: () => invoke('bubble-anchor'),
   open: () => invoke('open'),
-  pointer: over => invoke('pointer', over),
+  pointerRegion: region => invoke('pointer-region', region),
   touch: () => invoke('touch'),
   petting: () => invoke('petting'),
-  drag: (active, cancelled) => invoke('drag', active, cancelled),
+  drag: (active, from, mouse) => invoke('drag', active, from, mouse),
   reducedMotion: value => invoke('reduced-motion', value),
   motion: action => invoke('motion', action),
   close: () => invoke('close'),
@@ -33,6 +34,7 @@ contextBridge.exposeInMainWorld('pet', {
   onState: callback => { ipcRenderer.on('pet:update', (_, state) => callback(state)); },
   onBubbleAnchor: callback => { ipcRenderer.on('pet:bubble-anchor', (_, anchor) => callback(anchor)); },
   onPetPose: callback => { ipcRenderer.on('pet:pose', (_, pose) => callback(pose)); },
+  onDragEnded: callback => { ipcRenderer.on('pet:drag-ended', () => callback()); },
   onAudio: callback => { ipcRenderer.on('pet:audio', (_, audio) => callback(audio)); },
   onVoiceStop: callback => { ipcRenderer.on('pet:voice-stop', () => callback()); },
   onVoiceKey: callback => { ipcRenderer.on('pet:voice-key', (_, pressed) => callback(pressed)); },

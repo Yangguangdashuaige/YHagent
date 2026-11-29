@@ -137,7 +137,8 @@ h1, h2, p, ol { margin: 0; }
 
 #pet-view { display: grid; place-items: end center; height: 100vh; overflow: clip; user-select: none; }
 .pet-target { position: relative; width: 118px; height: 129px; display: grid; justify-items: center; align-items: end; padding-bottom: 2px; }
-.pet-open { display: grid; place-items: center; width: 102px; height: 96px; background: none; border: 0; padding: 0; }
+.pet-open { display: grid; place-items: center; width: 102px; height: 96px; background: none; border: 0; padding: 0; cursor: grab; touch-action: none; }
+.pet-open:active { cursor: grabbing; }
 .pet-open:hover { background: none; }
 .pet-controls {
   position: absolute;

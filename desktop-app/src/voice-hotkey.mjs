@@ -37,12 +37,22 @@ export function describeVoiceBinding(binding) {
   return [...Object.entries(MODIFIERS).filter(([name]) => binding[name]).map(([, key]) => key[1]), keyEntry(binding.code)[1]].join('+');
 }
 
-export function windowsVoiceChord(binding = DEFAULT_VOICE_BINDING) {
+function windowsKeyReader() {
   if (!keyState) {
     const user32 = require('koffi').load('user32.dll');
     keyState = user32.func('short __stdcall GetAsyncKeyState(int virtualKey)');
   }
-  const down = key => (keyState(key) & 0x8000) !== 0;
+  return keyState;
+}
+
+export function windowsMouseDown() {
+  const read = windowsKeyReader();
+  return ((read(0x01) | read(0x02)) & 0x8000) !== 0;
+}
+
+export function windowsVoiceChord(binding = DEFAULT_VOICE_BINDING) {
+  const read = windowsKeyReader();
+  const down = key => (read(key) & 0x8000) !== 0;
   const key = keyEntry(binding.code)[0];
   const modifiers = Object.keys(MODIFIERS).filter(name => binding[name]);
   return () => down(key) && modifiers.every(name => name === 'meta' ? down(0x5b) || down(0x5c) : down(MODIFIERS[name][0]));

@@ -20,6 +20,13 @@ function edges(bounds, area) {
   return [area.x, Math.max(area.x, area.x + area.width - bounds.width)];
 }
 
+function easedTravel(progress, duration) {
+  const ramp = Math.min(0.25, 115 / duration);
+  if (progress < ramp) return progress ** 2 / (2 * ramp * (1 - ramp));
+  if (progress > 1 - ramp) return 1 - (1 - progress) ** 2 / (2 * ramp * (1 - ramp));
+  return (progress - ramp / 2) / (1 - ramp);
+}
+
 export function moveDestination(to, bounds, area) {
   const position = typeof to === 'string' ? { left: 0, center: 0.5, right: 1 }[to] : to;
   if (!Number.isFinite(position) || position < 0 || position > 1) return null;
@@ -97,33 +104,48 @@ export class PetMotion {
     this.#show('fall', true);
   }
 
-  beginDrag(now) {
+  beginDrag(now, threshold = 0) {
     if (this.#drag) return;
     const { x, y } = this.io.cursor();
     const bounds = this.io.bounds();
-    this.#job = undefined;
-    this.#drag = { offsetX: x - bounds.x, offsetY: y - bounds.y, points: [{ x, now }] };
-    this.#show('held', true);
+    this.#drag = {
+      fromX: x, fromY: y, threshold, moved: threshold === 0,
+      offsetX: x - bounds.x, offsetY: y - bounds.y, points: [{ x, now }],
+    };
+    if (this.#drag.moved) {
+      this.#job = undefined;
+      this.#show('held', true);
+    }
   }
 
   #followDrag(now) {
     const point = this.io.cursor();
     const drag = this.#drag;
+    if (!drag.moved) {
+      if (Math.hypot(point.x - drag.fromX, point.y - drag.fromY) < drag.threshold) return;
+      drag.moved = true;
+      this.#job = undefined;
+      this.#show('held', true);
+    }
     drag.points = drag.points.filter(sample => now - sample.now <= 140);
     drag.points.push({ x: point.x, now });
-    this.#place(point.x - drag.offsetX, point.y - drag.offsetY);
+    const x = point.x - drag.offsetX;
+    const y = point.y - drag.offsetY;
+    const bounds = this.io.bounds();
+    if (x !== bounds.x || y !== bounds.y) this.#place(x, y);
   }
 
   endDrag(now, reduced, cancel = false) {
-    if (!this.#drag) return;
-    this.#followDrag(now);
-    const points = this.#drag.points;
+    if (!this.#drag) return false;
+    if (!cancel) this.#followDrag(now);
+    const { points, moved } = this.#drag;
+    this.#drag = undefined;
+    if (!moved) return false;
     const first = points[0];
     const last = points.at(-1);
     const dx = last.x - first.x;
     const ms = last.now - first.now;
     const toss = ms >= 35 && Math.abs(dx) >= 34 ? clamp(dx * 240 / ms, -280, 280) : 0;
-    this.#drag = undefined;
     this.#wait(now);
     const bounds = this.io.bounds();
     const targetY = floor(bounds, this.io.area(bounds));
@@ -135,6 +157,7 @@ export class PetMotion {
       this.#beginLanding(bounds, now, toss ? 600 : 430, toss, targetY - bounds.y);
     }
     if (!cancel) this.io.onDrag();
+    return true;
   }
 
   move(now, to, mode = 'walk', reduced = false) {
@@ -213,6 +236,7 @@ export class PetMotion {
     const delta = Math.max(0, now - this.#last);
     this.#last = now;
     if (this.#drag) {
+      if (!this.#drag.moved && this.#job) this.#job.at += delta;
       this.#followDrag(now);
       return;
     }
@@ -236,7 +260,8 @@ export class PetMotion {
       const progress = clamp((now - job.at) / job.duration, 0, 1);
       this.#show(job.name);
       if (job.target !== undefined) {
-        const travel = job.name === 'boost' ? 1 - (1 - progress) ** 2 : progress;
+        const travel = job.name === 'boost' || job.name === 'fall' ?
+          1 - (1 - progress) ** 2 : easedTravel(progress, job.duration);
         const y = job.name === 'fall' ? job.y + (job.floor - job.y) * progress ** 2 : job.floor;
         const x = Math.round(job.from + (job.target - job.from) * travel);
         if (x !== bounds.x || Math.round(y) !== bounds.y) this.#place(x, y);
