@@ -15,6 +15,11 @@ if (view === 'pet') {
   const button = byId('pet-touch');
   const grip = byId('pet-grip');
   mountFigure(button);
+  for (const file of ['walk.png', 'actions.png']) {
+    const atlas = new Image();
+    atlas.src = 'art/rain-operator/' + file;
+    void atlas.decode().catch(() => {});
+  }
   let interactive = false;
   let heldPointer;
   let pettingTimer;

@@ -276,7 +276,7 @@ function createWindows() {
   const webPreferences = { preload, sandbox: true, contextIsolation: true, nodeIntegration: false,
     autoplayPolicy: 'no-user-gesture-required' };
   pet = new BrowserWindow({
-    width: 158, height: 132, x: work.x + work.width - 185, y: work.y + work.height - 145,
+    width: 158, height: 156, x: work.x + work.width - 185, y: work.y + work.height - 169,
     transparent: true, frame: false, hasShadow: false, resizable: false, skipTaskbar: true,
     alwaysOnTop: true, show: false, webPreferences, icon,
   });
