@@ -7,14 +7,18 @@
 package deltaapi
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 )
 
 type flightCall struct {
-	done chan struct{}
-	val  json.RawMessage
-	err  error
+	done    chan struct{}
+	val     json.RawMessage
+	err     error
+	waiters int
+	cancel  context.CancelFunc
 }
 
 type flightGroup struct {
@@ -23,25 +27,49 @@ type flightGroup struct {
 }
 
 // Do 同 key 并发合并：首个调用执行 fn 并共享结果（含错误），后续调用阻塞等待
-func (g *flightGroup) Do(key string, fn func() (json.RawMessage, error)) (json.RawMessage, error) {
+func (g *flightGroup) Do(ctx context.Context, key string, fn func(context.Context) (json.RawMessage, error)) (json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	g.mu.Lock()
 	if g.m == nil {
 		g.m = make(map[string]*flightCall)
 	}
-	if c, ok := g.m[key]; ok {
-		g.mu.Unlock()
-		<-c.done
-		return c.val, c.err
+	c := g.m[key]
+	if c == nil {
+		work, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		c = &flightCall{done: make(chan struct{}), cancel: cancel}
+		g.m[key] = c
+		go func() {
+			defer cancel()
+			defer func() {
+				if recover() != nil {
+					c.err = errors.New("上游查询意外终止")
+				}
+				g.mu.Lock()
+				if g.m[key] == c {
+					delete(g.m, key)
+				}
+				close(c.done)
+				g.mu.Unlock()
+			}()
+			c.val, c.err = fn(work)
+		}()
 	}
-	c := &flightCall{done: make(chan struct{})}
-	g.m[key] = c
+	c.waiters++
 	g.mu.Unlock()
 
-	c.val, c.err = fn()
-	close(c.done)
-
-	g.mu.Lock()
-	delete(g.m, key)
-	g.mu.Unlock()
-	return c.val, c.err
+	select {
+	case <-c.done:
+		return c.val, c.err
+	case <-ctx.Done():
+		g.mu.Lock()
+		c.waiters--
+		if c.waiters == 0 && g.m[key] == c {
+			delete(g.m, key)
+			c.cancel()
+		}
+		g.mu.Unlock()
+		return nil, ctx.Err()
+	}
 }

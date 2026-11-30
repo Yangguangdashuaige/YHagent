@@ -31,9 +31,10 @@ type Source struct {
 
 // Result 联网搜索结果
 type Result struct {
-	Query   string   // 模型实际使用的搜索词（可能对原问题做了改写）
-	Answer  string   // 模型基于网页内容生成的中文摘要
-	Sources []Source // 引用来源（去重）
+	Query      string   // 模型实际使用的搜索词（可能对原问题做了改写）
+	Answer     string   // 模型基于网页内容生成的中文摘要
+	Sources    []Source // 引用来源（去重）
+	SearchedAt string
 }
 
 // ErrNotActivated 账号未开通联网内容插件

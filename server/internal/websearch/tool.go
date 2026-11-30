@@ -123,9 +123,10 @@ func RegisterTool(reg *ai.Registry, c *Client) {
 					Query:      cached.Query,
 					Summary:    cached.Answer,
 					Sources:    cached.Sources,
-					SearchedAt: time.Now().Format(time.RFC3339),
+					SearchedAt: cached.SearchedAt,
 					Activated:  true,
 				})
+				emitSearchEvidence(ctx, cached)
 				return searchResultPayload(cached), nil
 			}
 
@@ -149,17 +150,25 @@ func RegisterTool(reg *ai.Registry, c *Client) {
 			}
 
 			// 推送候选卡片给前端（回调由 SSE 层提供，无回调时静默跳过）
+			res.SearchedAt = time.Now().Format(time.RFC3339)
 			emitCandidate(ctx, Candidate{
 				Query:      res.Query,
 				Summary:    res.Answer,
 				Sources:    res.Sources,
-				SearchedAt: time.Now().Format(time.RFC3339),
+				SearchedAt: res.SearchedAt,
 				Activated:  true,
 			})
 			cachePut(args.Query, res)
+			emitSearchEvidence(ctx, res)
 			return searchResultPayload(res), nil
 		},
 	))
+}
+
+func emitSearchEvidence(ctx context.Context, result *Result) {
+	for _, source := range result.Sources[:min(len(result.Sources), 5)] {
+		ai.EmitEvidence(ctx, ai.Evidence{Title: source.Title, URL: source.URL, Source: "联网搜索"})
+	}
 }
 
 // searchResultPayload 构造回传给模型的联网搜索结果（缓存命中与新鲜结果共用）

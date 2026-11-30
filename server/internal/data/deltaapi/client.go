@@ -16,13 +16,17 @@ package deltaapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
+	"yhagent-server/internal/ai"
+	"yhagent-server/internal/config"
 	"yhagent-server/internal/data/cache"
 	"yhagent-server/internal/trace"
 )
@@ -52,7 +56,7 @@ const (
 	pathAmmoPack          = "/v1/sjz_api/ammo_pack"         // 子弹自选包收益
 	pathAmmoDay           = "/v1/sjz_api/ammo_day"          // 今日倒子弹低价预测
 	pathGunBuildCode      = "/v1/sjz_api/gun_gqm"           // 改枪码 - 烽火
-	pathSeasonTaskS12     = "/v1/sjz_api/task_s12"          // 赛季任务 - S12
+	pathSeasonTask        = "/v1/sjz_api/task_"             // 赛季任务，后接有效赛季
 	pathMapPassword       = "/v1/sjz_api/map_pwd"           // 今日密码
 	pathMarket            = "/v1/sjz_api/market"            // 当前市集所需物品
 )
@@ -83,6 +87,7 @@ type Client struct {
 	http     *http.Client
 	memCache *cache.Cache // 可选，为空则不缓存
 	flights  flightGroup  // 缓存击穿保护：同 key 并发请求合并
+	season   string
 }
 
 // NewClient 创建客户端：apiKey 对应 .env 的 DELTA_API_KEY，baseURL 为空时走正式环境
@@ -93,8 +98,16 @@ func NewClient(apiKey, baseURL string) *Client {
 	return &Client{
 		apiKey:  apiKey,
 		baseURL: baseURL,
-		http:    &http.Client{Timeout: httpTimeout},
+		season:  config.DefaultDeltaSeason,
+		http: &http.Client{Timeout: httpTimeout, CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}},
 	}
+}
+
+func (c *Client) WithSeason(season string) *Client {
+	c.season = season
+	return c
 }
 
 // WithCache 挂载项目自带的内存缓存，返回客户端自身便于链式初始化
@@ -120,6 +133,38 @@ type envelope struct {
 	Data    json.RawMessage `json:"data"`
 }
 
+func cacheScope(apiPath string, query url.Values, now time.Time) (string, time.Duration) {
+	key := apiPath
+	if len(query) > 0 {
+		key += "?" + query.Encode()
+	}
+	switch apiPath {
+	case pathMapPassword, pathKeysDay, pathAmmoDay:
+		return key + "#" + now.In(time.FixedZone("CST", 8*3600)).Format(time.DateOnly), 0
+	default:
+		return key, 15 * time.Minute
+	}
+}
+
+func emitMarketEvidence(ctx context.Context, endpoint string, storedAt time.Time, stale bool) {
+	var title string
+	switch endpoint {
+	case pathItemList, pathItemListPro, pathItemPriceAll:
+		title = "交易行价格"
+	case pathReadyBuildV3, pathReadyBuildV4, pathReadyBuildPlus, pathDIYReadyBuild:
+		title = "战备配装报价"
+	case pathKeysDay, pathAmmoDay:
+		title = "今日低价预测"
+	case pathMapPassword:
+		title = "今日地图密码"
+	case pathMarket:
+		title = "市集轮换"
+	}
+	if title != "" {
+		ai.EmitEvidence(ctx, ai.Evidence{Title: title, Source: "三角洲数据帝", UpdatedAt: storedAt.Format(time.RFC3339), Stale: stale})
+	}
+}
+
 // doGet 执行一次接口请求：拼参数 → 查缓存 → 发请求 → 校验业务码 → 写缓存。
 // query 只放业务参数，token 由本方法统一注入且不参与缓存键。
 // ttl <= 0 表示不缓存。
@@ -128,14 +173,12 @@ func (c *Client) doGet(ctx context.Context, apiPath string, query url.Values, tt
 		return nil, fmt.Errorf("三角洲API密钥未配置，请在 .env 中设置 DELTA_API_KEY")
 	}
 
-	cacheKey := apiPath
-	if len(query) > 0 {
-		cacheKey += "?" + query.Encode()
-	}
+	cacheKey, fallback := cacheScope(apiPath, query, time.Now())
 	if ttl > 0 && c.memCache != nil {
-		if cached, ok := c.memCache.Get(cacheKey); ok {
+		if cached, at, ok := c.memCache.GetWithTime(cacheKey); ok {
 			if raw, ok := cached.(json.RawMessage); ok {
 				trace.FromContext(ctx).NoteCacheHit()
+				emitMarketEvidence(ctx, apiPath, at, false)
 				return raw, nil
 			}
 		}
@@ -143,37 +186,45 @@ func (c *Client) doGet(ctx context.Context, apiPath string, query url.Values, tt
 
 	// 缓存未命中：singleflight 合并同 key 并发调用，上游三角洲接口同一时刻只会真正请求一次
 	// trace 口径：从缓存拿到（含临界区二次命中）记 hit；真正请求上游或合并等待记 miss，每次调用至多一条
-	fromCache := false
-	data, err := c.flights.Do(cacheKey, func() (json.RawMessage, error) {
+	data, err := c.flights.Do(ctx, cacheKey, func(work context.Context) (json.RawMessage, error) {
 		// 等待首个调用期间缓存可能已被填充，进入临界区后再查一次
 		if ttl > 0 && c.memCache != nil {
 			if cached, ok := c.memCache.Get(cacheKey); ok {
 				if raw, ok := cached.(json.RawMessage); ok {
-					fromCache = true
 					return raw, nil
 				}
 			}
 		}
 
 		// 统一注入密钥
-		query.Set("token", c.apiKey)
-
-		reqURL := c.baseURL + apiPath + "?" + query.Encode()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+		params, _ := url.ParseQuery(query.Encode())
+		params.Set("token", c.apiKey)
+		reqURL := c.baseURL + apiPath + "?" + params.Encode()
+		req, err := http.NewRequestWithContext(work, http.MethodGet, reqURL, nil)
 		if err != nil {
-			return nil, fmt.Errorf("构造请求失败: %w", err)
+			return nil, errors.New("三角洲数据接口地址无效")
 		}
 		req.Header.Set("Accept", "application/json")
 
 		resp, err := c.http.Do(req)
 		if err != nil {
-			return nil, fmt.Errorf("请求三角洲接口失败: %w", err)
+			if errors.Is(err, context.Canceled) {
+				return nil, context.Canceled
+			}
+			var timeout interface{ Timeout() bool }
+			if errors.As(err, &timeout) && timeout.Timeout() {
+				return nil, fmt.Errorf("三角洲数据接口超时: %w", context.DeadlineExceeded)
+			}
+			return nil, errors.New("无法连接三角洲数据接口")
 		}
 		defer resp.Body.Close()
 
 		body, err := io.ReadAll(io.LimitReader(resp.Body, 20<<20)) // 单接口响应上限 20MB，防异常响应吃光内存
 		if err != nil {
-			return nil, fmt.Errorf("读取响应失败: %w", err)
+			if work.Err() != nil {
+				return nil, work.Err()
+			}
+			return nil, errors.New("读取三角洲数据响应失败")
 		}
 		if resp.StatusCode != http.StatusOK {
 			return nil, fmt.Errorf("三角洲接口HTTP状态异常: %d", resp.StatusCode)
@@ -192,34 +243,42 @@ func (c *Client) doGet(ctx context.Context, apiPath string, query url.Values, tt
 			if tip == "" {
 				tip = fmt.Sprintf("业务码 %d", env.Code)
 			}
-			return nil, fmt.Errorf("三角洲接口返回错误: %s", tip)
+			return nil, fmt.Errorf("三角洲接口返回错误: %s", strings.NewReplacer(c.apiKey, "[已隐藏]", url.QueryEscape(c.apiKey), "[已隐藏]", url.PathEscape(c.apiKey), "[已隐藏]").Replace(tip))
 		}
 
-		if ttl > 0 && c.memCache != nil && len(env.Data) > 0 {
+		if work.Err() == nil && ttl > 0 && c.memCache != nil && len(env.Data) > 0 {
 			dataCopy := make(json.RawMessage, len(env.Data))
 			copy(dataCopy, env.Data)
-			c.memCache.Set(cacheKey, dataCopy, ttl)
+			c.memCache.SetWithFallback(cacheKey, dataCopy, ttl, fallback)
 		}
 		return env.Data, nil
 	})
 	if err == nil {
-		if fromCache {
-			trace.FromContext(ctx).NoteCacheHit()
-		} else {
-			trace.FromContext(ctx).NoteCacheMiss()
+		trace.FromContext(ctx).NoteCacheMiss()
+		at := time.Now()
+		if c.memCache != nil {
+			if _, written, ok := c.memCache.GetWithTime(cacheKey); ok {
+				at = written
+			}
 		}
+		emitMarketEvidence(ctx, apiPath, at, false)
 		return data, nil
 	}
-	// stale-while-error：上游失败时回吐过期缓存数据（若曾缓存过），
-	// 标注数据可能滞后——"10 分钟前的价格"几乎总是好于"查询失败"。
-	// 注：Get 正常路径过期即删，此处能拿到的一定是并发窗口内未清理的条目，
-	// 因此直接用 GetStale 尝试，拿到即用
-	if ttl > 0 && c.memCache != nil {
-		if stale, ok := c.memCache.GetStale(cacheKey); ok {
+	// 仅在独立的降级窗口内返回旧数据，附上缓存时间。
+	if ctx.Err() == nil && ttl > 0 && fallback > 0 && c.memCache != nil {
+		if value, at, ok := c.memCache.GetWithTime(cacheKey); ok {
+			if raw, ok := value.(json.RawMessage); ok {
+				trace.FromContext(ctx).NoteCacheHit()
+				emitMarketEvidence(ctx, apiPath, at, false)
+				return raw, nil
+			}
+		}
+		if stale, storedAt, ok := c.memCache.GetStale(cacheKey); ok {
 			if raw, ok := stale.(json.RawMessage); ok && len(raw) > 0 {
 				log.Printf("[deltaapi] 上游失败（%v），回吐过期缓存: %s", err, apiPath)
 				trace.FromContext(ctx).NoteStaleServed()
-				return json.RawMessage(fmt.Sprintf(`{"_stale":true,"_note":"数据源暂时不可用，以下为缓存的历史数据","data":%s}`, raw)), nil
+				emitMarketEvidence(ctx, apiPath, storedAt, true)
+				return json.RawMessage(fmt.Sprintf(`{"_stale":true,"_cached_at":%q,"_note":"数据源暂时不可用，以下为缓存的历史数据","data":%s}`, storedAt.Format(time.RFC3339), raw)), nil
 			}
 		}
 	}
@@ -494,7 +553,18 @@ func (c *Client) GunBuildCode(ctx context.Context, p GunBuildCodeParams) (json.R
 
 // SeasonTaskS12 赛季任务 - S12（单次消耗10点资源，随赛季更新）
 func (c *Client) SeasonTaskS12(ctx context.Context) (json.RawMessage, error) {
-	return c.doGet(ctx, pathSeasonTaskS12, queryValues(), cacheSeasonTTL)
+	return c.SeasonTask(ctx, "S12")
+}
+
+func (c *Client) SeasonTask(ctx context.Context, season string) (json.RawMessage, error) {
+	if strings.TrimSpace(season) == "" {
+		season = c.season
+	}
+	season, err := config.NormalizeSeason(season)
+	if err != nil {
+		return nil, err
+	}
+	return c.doGet(ctx, pathSeasonTask+strings.ToLower(season), queryValues(), cacheSeasonTTL)
 }
 
 // MapPassword 今日密码（消耗1点资源）

@@ -4,10 +4,12 @@ export class VoiceTranscript {
   #active;
   #job;
   #id = 0;
+  #report;
 
-  constructor(recognize, notify) {
+  constructor(recognize, notify, report = () => {}) {
     this.#recognize = recognize;
     this.#notify = notify;
+    this.#report = report;
   }
 
   snapshot() {
@@ -18,9 +20,25 @@ export class VoiceTranscript {
 
   begin(source) {
     const id = ++this.#id;
-    this.#active = { id, source, phase: 'listening', text: '' };
+    this.#active = { id, source, phase: 'listening', text: '', started: performance.now(), stages: new Set() };
     this.#notify();
     return id;
+  }
+
+  stage(id, stage) {
+    const session = this.#active;
+    if (!session || session.id !== id || session.stages.has(stage)) return false;
+    session.stages.add(stage);
+    this.#report(stage, Math.round(performance.now() - session.started));
+    return true;
+  }
+
+  fail(id, text) {
+    if (!this.#active || this.#active.id !== id) return false;
+    Object.assign(this.#active, { phase: 'error', text });
+    this.stage(id, 'error');
+    this.#notify();
+    return true;
   }
 
   cancel(id) {
@@ -36,6 +54,7 @@ export class VoiceTranscript {
       const text = await this.#decode(samples);
       if (this.#active !== session || session.phase !== 'listening' || !text || text === session.text) return;
       session.text = text;
+      this.stage(id, 'preview');
       this.#notify();
     } catch {
       // The final transcription can still run after a failed preview.
@@ -52,6 +71,7 @@ export class VoiceTranscript {
     const text = await this.#decode(samples);
     if (this.#active !== session) return null;
     Object.assign(session, { phase: 'ready', text });
+    this.stage(id, 'ready');
     this.#notify();
     return { text, source: session.source };
   }

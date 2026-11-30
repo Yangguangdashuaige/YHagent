@@ -65,6 +65,7 @@ func bearerToken(r *http.Request) string {
 //   - Bearer == SERVER_TOKEN → 匿名身份（uid=0），既有客户端零改动；
 //   - 否则当作账号令牌到 auth.Service 校验，通过 → 注入 UID；
 //   - 都不匹配 → 401。
+//
 // cfg.Auth 为 nil（账号系统未启用）时行为与旧版完全一致。
 func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	want := []byte(s.cfg.Token)
@@ -213,8 +214,12 @@ func (s *Server) checkSessionOwnership(w http.ResponseWriter, r *http.Request, s
 	if s.cfg.Auth == nil {
 		return true
 	}
-	owner, ok := s.cfg.Auth.SessionOwner(sessionID)
-	if !ok || owner == uidFromRequest(r) {
+	owner, err := s.cfg.Auth.LookupSessionOwner(sessionID)
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "无法验证会话归属"})
+		return false
+	}
+	if owner == 0 || owner == uidFromRequest(r) {
 		return true
 	}
 	writeJSON(w, http.StatusForbidden, map[string]string{

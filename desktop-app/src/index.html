@@ -47,6 +47,7 @@
     </header>
     <nav class="tabs" role="tablist" aria-label="桌宠面板">
       <button type="button" data-tab="chat" role="tab" aria-controls="chat" aria-selected="true">会话</button>
+      <button type="button" data-tab="loadout" role="tab" aria-controls="loadout" aria-selected="false">配装</button>
       <button type="button" data-tab="events" role="tab" aria-controls="events" aria-selected="false">事件</button>
       <button type="button" data-tab="live" role="tab" aria-controls="live" aria-selected="false">直播</button>
       <button type="button" data-tab="settings" role="tab" aria-controls="settings" aria-selected="false">设置</button>
@@ -71,6 +72,17 @@
         <textarea id="prompt" rows="2" placeholder="问小小轩…" aria-label="输入消息" maxlength="4000"></textarea>
         <div class="compose-actions"><button id="hold-to-talk" type="button" title="按住录音，松开识别" hidden>按住说</button><button id="capture" type="button" title="截屏并预览" hidden>截屏</button><button id="stop" type="button" hidden>停止</button><button type="submit" class="send">发送</button></div>
       </form>
+    </section>
+    <section id="loadout" class="tab-page inner" role="tabpanel" aria-label="配装" hidden>
+      <form id="loadout-form" class="settings-form">
+        <label for="loadout-minimum">入场战备门槛</label><input id="loadout-minimum" type="number" min="1500" max="780000" step="1" value="180000" required>
+        <label for="loadout-budget">现金上限（选填）</label><input id="loadout-budget" type="number" min="0" max="1000000000" step="1">
+        <label for="loadout-owned">已拥有的装备（每行一件，填全名）</label><textarea id="loadout-owned" rows="3" maxlength="2900"></textarea>
+        <label for="loadout-locked">必留装备（每行一项，格式为「部位＝装备全名」）</label><textarea id="loadout-locked" rows="3" maxlength="1900"></textarea>
+        <button type="submit" class="primary">查询并比较</button>
+      </form>
+      <p id="loadout-status" class="secondary" role="status"></p>
+      <ol id="loadout-results" class="loadout-results"></ol>
     </section>
     <section id="events" class="tab-page inner" role="tabpanel" aria-label="事件" hidden>
       <h2>事件记录</h2><p class="secondary" id="event-empty">发生输入、打断或工具调用后，会显示在这里。</p>
@@ -111,6 +123,16 @@
         <button type="button" id="demo">切回本地演示</button>
       </form>
       <p id="settings-status" class="secondary" role="status"></p>
+      <details id="account-memory">
+        <summary>账号偏好</summary>
+        <ol id="memory-list" class="loadout-results"></ol>
+        <form id="memory-form" class="settings-form">
+          <label for="memory-key">名称</label><input id="memory-key" maxlength="64" pattern="[a-z0-9_]+" placeholder="main_weapon" required>
+          <label for="memory-value">内容</label><input id="memory-value" maxlength="200" placeholder="常用的游戏装备" required>
+          <button type="submit">保存偏好</button>
+        </form>
+        <p id="memory-status" class="secondary" role="status"></p>
+      </details>
       <h3>桌宠行为</h3>
       <div class="control-row appearance-row">
         <label for="pref-figure">形象</label>

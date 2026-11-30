@@ -157,10 +157,12 @@ type Ingester interface {
 
 // Server HTTP 服务
 type Server struct {
-	cfg     Config
-	http    *http.Server
-	gate    *chatGate  // /v1/chat 全局并发闸门
-	limiter *ipLimiter // 对话类接口按 IP 限流
+	cfg          Config
+	http         *http.Server
+	gate         *chatGate  // /v1/chat 全局并发闸门
+	limiter      *ipLimiter // 对话类接口按 IP 限流
+	desktopMu    sync.Mutex
+	desktopCalls map[string]*desktopCall
 }
 
 // withRateLimit 对话类接口的按 IP 限流中间件（超阈返回 429）
@@ -213,6 +215,7 @@ func New(cfg Config) (*Server, error) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
+	mux.HandleFunc("GET /readyz", s.handleReady)
 	// 账号系统四件套：注册/登录开放（仅按 IP 限流兜底），登出/查本人需账号令牌
 	mux.HandleFunc("POST /v1/auth/register", s.withRateLimit(s.handleRegister))
 	mux.HandleFunc("POST /v1/auth/login", s.withRateLimit(s.handleLogin))
@@ -220,6 +223,17 @@ func New(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /v1/auth/me", s.withUserAuth(s.handleMe))
 	// 对话类三件套统一叠加鉴权 + 按 IP 限流（中间件从外到内：先鉴权再限流）
 	mux.HandleFunc("POST /v1/chat", s.withAuth(s.withRateLimit(s.handleChat)))
+	mux.HandleFunc("GET /v1/desktop/status", s.withAuth(func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"model": "yhagent"})
+	}))
+	mux.HandleFunc("POST /v1/desktop/session", s.withAuth(s.withRateLimit(s.handleNewSession)))
+	mux.HandleFunc("POST /v1/desktop/chat", s.withAuth(s.withRateLimit(s.handleChat)))
+	mux.HandleFunc("POST /v1/desktop/tool-result", s.withAuth(s.handleDesktopReceipt))
+	mux.HandleFunc("POST /v1/desktop/feedback", s.withAuth(s.withRateLimit(s.handleFeedback)))
+	mux.HandleFunc("POST /v1/desktop/loadout", s.withAuth(s.withRateLimit(s.handleDesktopLoadout)))
+	mux.HandleFunc("GET /v1/account/memories", s.withUserAuth(s.handleMemories))
+	mux.HandleFunc("PUT /v1/account/memories/{key}", s.withUserAuth(s.handleMemories))
+	mux.HandleFunc("DELETE /v1/account/memories/{key}", s.withUserAuth(s.handleMemories))
 	mux.HandleFunc("POST /v1/session/new", s.withAuth(s.withRateLimit(s.handleNewSession)))
 	mux.HandleFunc("POST /v1/session/reset", s.withAuth(s.withRateLimit(s.handleReset)))
 	mux.HandleFunc("GET /v1/session/history", s.withAuth(s.withRateLimit(s.handleSessionHistory)))
@@ -252,7 +266,9 @@ func New(cfg Config) (*Server, error) {
 	// OpenAI 兼容门面（可选）：鉴权复用主令牌/账号令牌，对话类按 IP 限流。
 	// Coopanion 的流式长回答与 /v1/chat 同属对话闸门范围。
 	if cfg.OpenAICompat != nil {
-		mux.HandleFunc("POST /v1/chat/completions", s.withAuth(s.withRateLimit(cfg.OpenAICompat.ServeChat)))
+		mux.HandleFunc("POST /v1/chat/completions", s.withAuth(s.withRateLimit(func(w http.ResponseWriter, r *http.Request) {
+			cfg.OpenAICompat.ServeChat(w, r.WithContext(ai.WithUID(r.Context(), uidFromRequest(r))))
+		})))
 		mux.HandleFunc("GET /v1/models", s.withAuth(cfg.OpenAICompat.ServeModels))
 	}
 
@@ -293,12 +309,21 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
+func (s *Server) handleReady(w http.ResponseWriter, _ *http.Request) {
+	knowledge := false
+	if provider, ok := s.cfg.Chat.(interface{ Tools() *ai.Registry }); ok {
+		_, knowledge = provider.Tools().Get("search_knowledge")
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "knowledge": knowledge, "turn_replay": ai.DefaultTurnStore != nil})
+}
+
 type chatRequest struct {
-	SessionID   string   `json:"session_id"`
-	Message     string   `json:"message"`
-	Images      []string `json:"images"`       // 可选，元素为 data URL：data:image/jpeg;base64,...
-	ResumeTurn  string   `json:"resume_turn"`  // 断线续传：凭 trace 事件的 turn_id 回放 WAL，不重发上游
-	ResumeAfter int      `json:"resume_after"` // 已收到的最后 seq，仅补发序号 > 此值的分片
+	SessionID   string       `json:"session_id"`
+	Message     string       `json:"message"`
+	Images      []string     `json:"images"`       // 可选，元素为 data URL：data:image/jpeg;base64,...
+	ResumeTurn  string       `json:"resume_turn"`  // 断线续传：凭 trace 事件的 turn_id 回放 WAL，不重发上游
+	ResumeAfter int          `json:"resume_after"` // 已收到的最后 seq，仅补发序号 > 此值的分片
+	Desktop     desktopInput `json:"desktop"`
 }
 
 // queueEvent SSE queue 事件载荷：Waiting>0 = 正在排队（含自己在内的人数），
@@ -372,8 +397,17 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, errInvalidSession())
 		return
 	}
+	if req.ResumeTurn != "" && (!reTurnID.MatchString(req.ResumeTurn) || req.ResumeAfter < 0) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "续传参数无效"})
+		return
+	}
 	// 会话归属：登录用户签发的会话只有归属者本人可用（挡 sessionID 盗用越权）
-	if !s.checkSessionOwnership(w, r, req.SessionID) {
+	desktop := r.URL.Path == "/v1/desktop/chat"
+	if desktop && !s.checkDesktopSession(w, r, req.SessionID) || !desktop && !s.checkSessionOwnership(w, r, req.SessionID) {
+		return
+	}
+	if desktop && req.ResumeTurn == "" && !req.Desktop.valid() {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "桌宠回合参数无效"})
 		return
 	}
 	flusher, ok := w.(http.Flusher)
@@ -398,7 +432,9 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	// 心跳协程也会并发写：所有 SSE 写入统一走 writeMu 串行化，防止响应撕裂。
 	var writeMu sync.Mutex
 	stopHeartbeat := make(chan struct{})
+	heartbeatDone := make(chan struct{})
 	go func() {
+		defer close(heartbeatDone)
 		ticker := time.NewTicker(sseHeartbeat)
 		defer ticker.Stop()
 		for {
@@ -418,7 +454,10 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
-	defer close(stopHeartbeat)
+	defer func() {
+		close(stopHeartbeat)
+		<-heartbeatDone
+	}()
 
 	writeEvent := func(event string, payload any) bool {
 		data, _ := json.Marshal(payload) // 文本/结构体统一 JSON 编码，换行/特殊字符安全
@@ -460,6 +499,23 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	ctx := websearch.WithCandidateFunc(r.Context(), func(cand websearch.Candidate) {
 		writeEvent("candidate", cand)
 	})
+	if desktop {
+		var citationMu sync.Mutex
+		citations := make([]ai.Evidence, 0, 8)
+		ctx = ai.WithEvidenceFunc(ctx, func(item ai.Evidence) {
+			citationMu.Lock()
+			defer citationMu.Unlock()
+			for _, existing := range citations {
+				if existing == item {
+					return
+				}
+			}
+			if len(citations) < 8 {
+				citations = append(citations, item)
+				writeEvent("sources", citations)
+			}
+		})
+	}
 	// 注入工具状态回调：每个工具开始/结束时推 tool 事件（含入参摘要与轮次），
 	// 网页端据此显示「联网搜索: M14改枪… 3.2s」实时进度
 	ctx = ai.WithToolEventFunc(ctx, func(ev ai.ToolEvent) {
@@ -484,11 +540,16 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		case ai.ProgressClarify:
 			// ask_user 候选选项：前端渲染选项卡（玩家点选或自定义输入）
 			writeEvent("clarify", ev)
+		case ai.ProgressUsage:
+			writeEvent("usage", ev)
 		}
 	})
 	// 账号身份透传：登录用户（账号令牌）的会话注入长期记忆画像、轮末异步提取用户事实；
 	// 主令牌匿名请求 uid=0，长期记忆能力自动关闭，行为与未启用时一致
 	ctx = ai.WithUID(ctx, uidFromRequest(r))
+	if desktop {
+		ctx = ai.WithDesktopControls(ctx, s.desktopControls(uidFromRequest(r), req, len(images) != 0, writeEvent))
+	}
 	err = s.cfg.Chat.ChatWithSessionImages(ctx, req.SessionID, req.Message, images, func(chunk string) {
 		writeEvent("chunk", chunk)
 	})
@@ -506,11 +567,11 @@ type resetRequest struct {
 
 // feedbackRequest 反馈提交入参（前端回答气泡 👍👎 按钮）
 type feedbackRequest struct {
-	TraceID   string `json:"trace_id"`  // 可选：本轮 trace 标识（trace 未启用/桌面端为空）
+	TraceID   string `json:"trace_id"` // 可选：本轮 trace 标识（trace 未启用/桌面端为空）
 	SessionID string `json:"session_id"`
-	Rating    int    `json:"rating"`    // 1=赞 / -1=踩
-	Question  string `json:"question"`  // 本轮用户提问原文（案例库检索键）
-	Answer    string `json:"answer"`    // 本轮回答原文（点赞时进案例库）
+	Rating    int    `json:"rating"`   // 1=赞 / -1=踩
+	Question  string `json:"question"` // 本轮用户提问原文（案例库检索键）
+	Answer    string `json:"answer"`   // 本轮回答原文（点赞时进案例库）
 }
 
 // handleFeedback 收集回答反馈：点赞问答对自动进入 few-shot 案例库（后续相似
@@ -529,6 +590,28 @@ func (s *Server) handleFeedback(w http.ResponseWriter, r *http.Request) {
 	if req.Rating != 1 && req.Rating != -1 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "rating 只支持 1（赞）或 -1（踩）"})
 		return
+	}
+	if r.URL.Path == "/v1/desktop/feedback" {
+		if !s.checkDesktopSession(w, r, req.SessionID) {
+			return
+		}
+		if !reTurnID.MatchString(req.TraceID) || ai.DefaultTurnStore == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺少可核对的回合记录"})
+			return
+		}
+		entries := ai.DefaultTurnStore.ReplayAll(req.TraceID)
+		if len(entries) == 0 || entries[0].SessionID != req.SessionID || entries[len(entries)-1].Kind != "done" {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到完整的回合记录"})
+			return
+		}
+		req.Question = entries[0].Query
+		var answer strings.Builder
+		for _, entry := range entries {
+			if entry.Kind == "chunk" {
+				answer.WriteString(entry.Text)
+			}
+		}
+		req.Answer = answer.String()
 	}
 	if err := s.cfg.Feedback.Submit(ai.Feedback{
 		TraceID:   req.TraceID,

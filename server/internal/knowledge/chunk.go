@@ -8,6 +8,8 @@ package knowledge
 import (
 	"bufio"
 	"strings"
+
+	"yhagent-server/internal/ai"
 )
 
 // 切片参数：中文语境按 rune 计数。单片约 600 字，兼顾检索精度与上下文完整度。
@@ -18,10 +20,11 @@ const (
 
 // Chunk 是一个知识切片。Content 为最终送入向量化模型和大模型的完整文本（含标题前缀）。
 type Chunk struct {
-	ID      int    `json:"id"`      // 全局序号，与向量下标一一对应
-	Source  string `json:"source"`  // 来源文件名，回答时可标注出处
-	Title   string `json:"title"`   // 标题面包屑，如 "武器攻略 > M14 > 压枪技巧"
-	Content string `json:"content"` // 标题 + 正文
+	ID       int         `json:"id"`      // 全局序号，与向量下标一一对应
+	Source   string      `json:"source"`  // 来源文件名，回答时可标注出处
+	Title    string      `json:"title"`   // 标题面包屑，如 "武器攻略 > M14 > 压枪技巧"
+	Content  string      `json:"content"` // 标题 + 正文
+	Evidence ai.Evidence `json:"evidence,omitempty"`
 }
 
 // EmbedInput 返回该切片送入向量化模型的输入文本：面包屑的**最深小节名**

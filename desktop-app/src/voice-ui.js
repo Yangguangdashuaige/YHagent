@@ -37,21 +37,31 @@ window.createPetVoice = function createPetVoice({ bridge, button, prompt, status
     if (recording === request) recording = undefined;
   }
 
+  function failure(request, code, text) {
+    note(text);
+    if (request.id) void bridge.voiceStage(request.id, code);
+  }
+
   async function finalize(request) {
     if (recording !== request || request.processing) return;
     request.processing = true;
     let keepPreview = false;
     try {
       if (request.size < sampleRate / 10) {
-        note('录音太短，请按住说话后再松开。');
+        keepPreview = true;
+        failure(request, 'short', '录音太短，请按住说话后再松开。');
         return;
       }
       const pcm = request.pcm.slice(0, request.size);
-      if (request.peak < 0.008) { note('没有录到清晰的语音。'); return; }
+      if (request.peak < 0.008) { keepPreview = true; failure(request, 'silent', '没有录到清晰的语音。'); return; }
       note('正在本地识别…');
       const result = await bridge.voiceRecognize(pcm, request.source, request.id);
       if (recording !== request) return;
-      if (!result.ok || !result.text) { note(result.message || '没有识别到语音。'); return; }
+      if (!result.ok || !result.text) {
+        keepPreview = true;
+        failure(request, result.ok ? 'empty' : 'asr', result.message || '没有识别到语音。');
+        return;
+      }
       if (result.sent) {
         keepPreview = true;
         note('语音已转成文字并发送。');
@@ -61,7 +71,7 @@ window.createPetVoice = function createPetVoice({ bridge, button, prompt, status
         note('语音已转成文字，可编辑后发送。');
       }
     } catch {
-      if (recording === request) note('本地语音识别失败。');
+      if (recording === request) { keepPreview = true; failure(request, 'asr', '本地语音识别失败。'); }
     } finally {
       cleanup(request, !keepPreview);
     }
@@ -101,6 +111,7 @@ window.createPetVoice = function createPetVoice({ bridge, button, prompt, status
         if (recording !== request || !request.held) return;
         const chunk = inputBuffer.getChannelData(0).subarray(0, maxSamples - request.size);
         if (chunk.length) {
+          if (request.size === 0) void bridge.voiceStage(request.id, 'sample');
           request.pcm.set(chunk, request.size);
           request.size += chunk.length;
           for (const sample of chunk) request.peak = Math.max(request.peak, Math.abs(sample));
@@ -109,6 +120,7 @@ window.createPetVoice = function createPetVoice({ bridge, button, prompt, status
       microphone.connect(processor).connect(silence).connect(context.destination);
       await context.resume();
       if (recording !== request || !request.held) return;
+      void bridge.voiceStage(request.id, 'microphone');
       button.dataset.recording = 'true';
       note('录音中，松开识别。');
       request.previewTimer = setInterval(() => {
@@ -121,10 +133,11 @@ window.createPetVoice = function createPetVoice({ bridge, button, prompt, status
       request.limit = setTimeout(() => finish(source), 25000);
     } catch (error) {
       if (recording !== request) return;
-      note(error.name === 'NotAllowedError' ? '麦克风权限被拒绝，请在 Windows 设置中允许桌面应用使用麦克风。' :
+      failure(request, error.name === 'NotAllowedError' ? 'permission' : error.name === 'NotFoundError' ? 'missing' : 'starting',
+        error.name === 'NotAllowedError' ? '麦克风权限被拒绝，请在 Windows 设置中允许桌面应用使用麦克风。' :
         error.name === 'NotFoundError' ? '找不到可用的麦克风。' :
           '录音启动失败，请检查麦克风是否可用。');
-      cleanup(request);
+      cleanup(request, !request.id);
     }
   }
 
@@ -134,8 +147,8 @@ window.createPetVoice = function createPetVoice({ bridge, button, prompt, status
     request.held = false;
     release(request);
     if (!request.node) {
-      cleanup(request);
-      note('麦克风还没准备好，请按住说话后再松开。');
+      failure(request, 'starting', '麦克风还没准备好，请按住说话后再松开。');
+      cleanup(request, !request.id);
       return;
     }
     request.microphone?.disconnect();

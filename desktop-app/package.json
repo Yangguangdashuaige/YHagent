@@ -1,6 +1,6 @@
 {
   "name": "yhagent-desktop",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "private": true,
   "author": "YHagent",
   "description": "小小轩独立桌面客户端",
@@ -9,7 +9,8 @@
     "start": "electron .",
     "test": "node --test",
     "models": "node scripts/fetch-models.mjs",
-    "dist:win": "npm run models && install-electron && electron-builder --win nsis --x64 --publish never"
+    "dist:win": "npm run models && install-electron && electron-builder --win nsis --x64 --publish never",
+    "smoke:win": "node scripts/smoke-windows-package.mjs"
   },
   "build": {
     "appId": "org.yhagent.xiaoxiaoxuan",

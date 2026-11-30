@@ -59,6 +59,9 @@ sync_caddy() {
 [ -f "$NEW_BIN" ] || die "找不到新二进制 ${NEW_BIN}，请先解压新部署包并进入 yhagent-deploy 目录"
 [ -f "$CUR_BIN" ] || die "当前未安装 ${CUR_BIN}，首次部署请改用：sudo bash install.sh"
 [ -f "$SERVICE_FILE" ] || die "未找到 ${SERVICE_FILE}，首次部署请改用：sudo bash install.sh"
+command -v curl >/dev/null 2>&1 || die '部署健康检查需要 curl'
+source "${SCRIPT_DIR}/healthcheck.sh"
+health_url="$(yhagent_health_url "${APP_DIR}/.env")"
 
 # ---- 1. 校验新产物是 Linux ELF ----
 ELF_MAGIC="$(printf '\177ELF')"
@@ -83,44 +86,45 @@ mkdir -p "${APP_DIR}/releases"
 cp -a "$CUR_BIN" "$BAK_BIN"
 log "已备份旧版本到 ${BAK_BIN}"
 
-# ---- 4. 替换并重启 ----
-log "安装新二进制"
-install -m 0755 "$NEW_BIN" "$CUR_BIN"
-
-# MCP stdio 服务器：包内有则一并更新（旧部署包无此文件时跳过，不影响主服务）
-MCP_BIN_SRC="${SCRIPT_DIR}/yhagent-mcp"
-if [ -f "$MCP_BIN_SRC" ]; then
-    install -m 0755 "$MCP_BIN_SRC" "${APP_DIR}/yhagent-mcp"
-    log "已更新 MCP 服务器 ${APP_DIR}/yhagent-mcp"
-fi
-
-# 随包数据文件一并更新（知识库索引/改枪配件库）；
-# kb-extra（玩家采纳的联网知识）等运行时用户数据不在部署包里，不受影响
-for rel in 'index.gob' 'compat/gunparts.json'; do
-    src="${SCRIPT_DIR}/data/${rel}"
-    if [ -f "$src" ]; then
-        dst="${APP_DIR}/data/${rel}"
-        mkdir -p "$(dirname "$dst")"
-        install -m 0644 "$src" "$dst"
-        log "已更新数据文件 data/${rel}"
+backup_dir="${BAK_BIN}.files"
+mkdir -m 0700 "$backup_dir"
+sources=("${SCRIPT_DIR}/yhagent-mcp" "${SCRIPT_DIR}/data/index.gob" "${SCRIPT_DIR}/data/compat/gunparts.json" "${SCRIPT_DIR}/yhagent.service")
+targets=("${APP_DIR}/yhagent-mcp" "${APP_DIR}/data/index.gob" "${APP_DIR}/data/compat/gunparts.json" "$SERVICE_FILE")
+modes=(0755 0644 0644 0644)
+changed=()
+for i in "${!sources[@]}"; do
+    if [[ -f ${sources[$i]} ]] && ! cmp -s "${sources[$i]}" "${targets[$i]}"; then
+        changed+=("$i")
+        if [[ -f ${targets[$i]} ]]; then cp -a "${targets[$i]}" "$backup_dir/$i"; fi
     fi
 done
 
-# unit 文件若包内有更新则一并刷新（ yhagent.service 与脚本同目录 ）
-if [ -f "${SCRIPT_DIR}/yhagent.service" ]; then
-    if ! cmp -s "${SCRIPT_DIR}/yhagent.service" "$SERVICE_FILE"; then
-        log "systemd unit 有变化，已更新"
-        install -m 0644 "${SCRIPT_DIR}/yhagent.service" "$SERVICE_FILE"
-        systemctl daemon-reload
-    fi
-fi
+apply_update() {
+    install -m 0755 "$NEW_BIN" "$CUR_BIN" || return 1
+    local i
+    for i in "${changed[@]}"; do
+        mkdir -p "$(dirname "${targets[$i]}")" || return 1
+        install -m "${modes[$i]}" "${sources[$i]}" "${targets[$i]}" || return 1
+    done
+    systemctl daemon-reload
+}
 
-log "重启服务"
-systemctl restart "$NAME"
-sleep 2
+restore_update() {
+    install -m 0755 "$BAK_BIN" "$CUR_BIN" || return 1
+    local i
+    for i in "${changed[@]}"; do
+        if [[ -f $backup_dir/$i ]]; then
+            cp -a "$backup_dir/$i" "${targets[$i]}" || return 1
+        else
+            rm -f -- "${targets[$i]}" || return 1
+        fi
+    done
+    systemctl daemon-reload
+}
 
+log "应用更新并重启服务"
 # ---- 5. 健康检查，失败自动回滚 ----
-if systemctl is-active --quiet "$NAME"; then
+if apply_update && systemctl restart "$NAME" && yhagent_wait_http "$health_url" && systemctl is-active --quiet "$NAME"; then
     log "更新成功，服务运行中"
     echo
     journalctl -u "$NAME" -n 15 --no-pager || true
@@ -129,8 +133,9 @@ if systemctl is-active --quiet "$NAME"; then
     echo "  sudo install -m 0755 ${BAK_BIN} ${CUR_BIN} && sudo systemctl restart ${NAME}"
     # 只保留最近 5 个历史版本
     # shellcheck disable=SC2012
-    ls -1t "${APP_DIR}/releases"/yhagent-server-* 2>/dev/null | tail -n +6 | while read -r old; do
+    find "${APP_DIR}/releases" -maxdepth 1 -type f -name 'yhagent-server-*' -printf '%T@ %p\n' | sort -rn | cut -d' ' -f2- | tail -n +6 | while IFS= read -r old; do
         rm -f "$old"
+        if [[ -d $old.files ]]; then rm -f -- "$old.files/0" "$old.files/1" "$old.files/2" "$old.files/3"; rmdir -- "$old.files"; fi
         warn "已清理过期备份：$old"
     done
 
@@ -140,13 +145,11 @@ if systemctl is-active --quiet "$NAME"; then
 fi
 
 warn "新版本启动失败，自动回滚到 ${BAK_BIN}"
-install -m 0755 "$BAK_BIN" "$CUR_BIN"
-systemctl restart "$NAME" || true
-sleep 2
-if systemctl is-active --quiet "$NAME"; then
+if restore_update && systemctl restart "$NAME" && yhagent_wait_http "$health_url" healthz && systemctl is-active --quiet "$NAME"; then
     warn "已回滚到旧版本，服务恢复正常。新版本仍保留在 ${NEW_BIN}"
 else
-    warn "回滚后服务仍异常，请立即人工排查：journalctl -u ${NAME} -n 80 --no-pager"
+    journalctl -u "$NAME" -n 40 --no-pager || true
+    die "自动回滚未完成，请查看日志：journalctl -u ${NAME} -n 80 --no-pager"
 fi
 journalctl -u "$NAME" -n 40 --no-pager || true
 die "更新失败，已回滚。"

@@ -28,6 +28,7 @@ import (
 // 其余字段（top_p/response_format 等）由 json 解码天然忽略。
 type ChatRequest struct {
 	Model            string          `json:"model"`
+	SessionID        string          `json:"session_id,omitempty"`
 	Messages         []WireMessage   `json:"messages"`
 	Tools            []WireTool      `json:"tools,omitempty"`
 	Stream           bool            `json:"stream,omitempty"`

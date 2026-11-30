@@ -1,0 +1,18 @@
+{"id":"H01","query":"军用望远镜是几级物资？包里放得下吗？","category":"item","qtype":"lookup","difficulty":"easy","expected":["物品-军用望远镜.md"],"gold":"5级金品，占2×2格。"}
+{"id":"H02","query":"战地医疗箱开一下要几秒？","category":"item","qtype":"lookup","difficulty":"easy","expected":["物品-战地医疗箱.md"],"gold":"生效时间3.5秒。"}
+{"id":"H03","query":"定位接收器占几格，能挂交易行吗？","category":"item","qtype":"lookup","difficulty":"easy","expected":["物品-定位接收器.md"],"gold":"占1×1格，可在交易行交易。"}
+{"id":"H04","query":"普通固态跟高速固态各是什么品质？","category":"item","qtype":"compare","difficulty":"medium","expected":["物品-固态硬盘.md","物品-高速固态硬盘.md"],"require_all":true}
+{"id":"H05","query":"便携军用雷达和军用电台谁更占包？","category":"item","qtype":"compare","difficulty":"medium","expected":["物品-便携军用雷达.md","物品-军用电台.md"],"require_all":true}
+{"id":"H06","query":"巴别塔那张供电卡是啥级别？能买到吗？","category":"item","qtype":"colloquial","difficulty":"medium","expected":["物品-巴别塔供电权限卡.md"]}
+{"id":"H07","query":"暗星燃料单元几格？","category":"item","qtype":"lookup","difficulty":"easy","expected":["物品-暗星燃料单元.md"]}
+{"id":"H08","query":"装甲车电池是电子物品还是能源？","category":"item","qtype":"confusable","difficulty":"medium","expected":["物品-装甲车电池.md"]}
+{"id":"H09","query":"单反相机和数码相机能不能交易行卖？","category":"item","qtype":"compare","difficulty":"medium","expected":["物品-单反相机.md","物品-数码相机.md"],"require_all":true}
+{"id":"H10","query":"火箭燃料跟固体燃料是同一种东西吗？","category":"item","qtype":"confusable","difficulty":"medium","expected":["物品-火箭燃料.md","物品-固体燃料.md"],"require_all":true}
+{"id":"H11","query":"活动给的新手材料箱能挂交易行不？","category":"item","qtype":"colloquial","difficulty":"medium","expected":["物品-新手材料箱.md"]}
+{"id":"H12","query":"雷达侧门那张钥匙是哪张图的？","category":"item","qtype":"colloquial","difficulty":"medium","expected":["物品-雷达侧门钥匙.md"]}
+{"id":"H13","query":"群星的 PC 预下载是几号开始的？","category":"announce","qtype":"date_lookup","difficulty":"hard","expected":["官方公告-20260830-新赛季_群星_PC版本预更新安排说明.md"]}
+{"id":"H14","query":"裂变赛季电脑端可以提前下更新吗？","category":"announce","qtype":"paraphrase","difficulty":"medium","expected":["官方公告-20260621-新赛季“裂变”PC版本预更新安排说明.md"]}
+{"id":"H15","query":"阿萨拉赛季结束后官方出了安全打击回顾吗？","category":"announce","qtype":"lookup","difficulty":"medium","expected":["官方公告-20260129-《三角洲行动》阿萨拉赛季安全打击回顾.md"]}
+{"id":"H16","query":"绑了的东西跑一趟还能卖交易行吗？","category":"mechanism","qtype":"paraphrase","difficulty":"hard","expected":["机制-道具绑定与收集者任务规则.md"]}
+{"id":"H17","query":"前握把的槽位会和手电冲突吗？","category":"mechanism","qtype":"colloquial","difficulty":"hard","expected":["机制-配件槽位体系与装配规则.md"]}
+{"id":"H18","query":"每个配件的操控加成是乘起来还是加起来？","category":"mechanism","qtype":"paraphrase","difficulty":"medium","expected":["机制-改枪五维属性与配件修正.md"]}

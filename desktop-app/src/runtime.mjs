@@ -35,8 +35,9 @@ export class PetRuntime {
         if (typeof row.details === 'string') result.details = row.details.slice(0, 16000);
         if (row.status === 'error' && typeof row.error === 'string') result.error = row.error.slice(0, 300);
         if (result.status === 'done' && Array.isArray(row.options)) {
-          result.options = row.options.filter(option => typeof option === 'string').slice(0, 3).map(option => option.slice(0, 80));
+          result.options = row.options.filter(option => typeof option === 'string').slice(0, 4).map(option => option.slice(0, 80));
         }
+        Object.assign(result, replyMetadata(row));
       }
       return result;
     }, MAX_MESSAGES);
@@ -62,6 +63,18 @@ export class PetRuntime {
   archive() {
     const { messages, events } = this.snapshot();
     return { messages, events, history: this.#history };
+  }
+
+  markFeedback(id, rating) {
+    const message = this.#messages.find(row => row.id === id && row.status === 'done');
+    if (!message) return;
+    message.rating = rating;
+    this.#emit();
+  }
+
+  noteVoice(stage, elapsed) {
+    this.#log('voice', `${stage} · ${elapsed} ms`);
+    this.#emit();
   }
 
   submit(value, image, { spoken = false } = {}) {
@@ -148,10 +161,16 @@ export class PetRuntime {
     this.#emit();
   }
 
-  setAdapter(adapter) {
+  setAdapter(adapter, { clearConversation = false } = {}) {
     this.cancel();
     this.#adapter = adapter;
     this.#history = [];
+    if (clearConversation) {
+      this.#messages = [];
+      this.#events = [];
+      this.#liveNotes = [];
+      this.#drainTouches();
+    }
   }
 
   dispose() {
@@ -205,6 +224,11 @@ export class PetRuntime {
           this.#emit();
         },
         onTool: call => this.#applyTool(turn, call),
+        onMetadata: metadata => {
+          if (this.#active !== turn) return;
+          Object.assign(turn.reply, replyMetadata(metadata));
+          this.#emit();
+        },
       });
       if (this.#active !== turn) return;
       if (!turn.presented) Object.assign(turn.reply, projectReply(turn.raw || result || '这条没收到，重说一遍？', true));
@@ -214,7 +238,9 @@ export class PetRuntime {
       const complete = !details ? summary : replyIncludesSummary(summary, details) ? details : summary + '\n' + details;
       this.#history.push({ role: 'assistant', content: complete });
       this.#history.splice(0, Math.max(0, this.#history.length - 16));
-      this.#log('done', `回合 #${turn.id} 完成`);
+      const usage = turn.reply.usage?.total ? ` · ${turn.reply.usage.total} token` : '';
+      const trace = turn.reply.traceId ? ` · ${turn.reply.traceId}` : '';
+      this.#log('done', `回合 #${turn.id} 完成${usage}${trace}`);
     } catch (error) {
       if (this.#active !== turn) return;
       turn.reply.status = 'error';
@@ -267,7 +293,7 @@ export class PetRuntime {
     }
     if (call.name === 'pet_ask' && typeof args?.question === 'string' && Array.isArray(args.options)) {
       const options = [...new Set(args.options.filter(option => typeof option === 'string')
-        .map(option => option.trim().slice(0, 80)).filter(Boolean))].slice(0, 3);
+        .map(option => option.trim().slice(0, 80)).filter(Boolean))].slice(0, 4);
       if (args.question.trim() && options.length) {
         turn.reply.text = args.question.trim().slice(0, 300);
         turn.reply.details = '';
@@ -319,6 +345,24 @@ function describeTouches({ tap, drag }) {
 
 function motionReply(result) {
   return result?.message || (result === true || result?.ok ? '桌宠已接到动作指令。' : '桌宠现在无法执行这个动作。');
+}
+
+function replyMetadata(row) {
+  const result = {};
+  if (typeof row.traceId === 'string' && /^[a-z0-9_-]{8,80}$/i.test(row.traceId)) result.traceId = row.traceId;
+  if (typeof row.sessionId === 'string' && /^sess_[a-f0-9]{32}$/.test(row.sessionId)) result.sessionId = row.sessionId;
+  if (row.usage && ['prompt', 'completion', 'total'].every(field => Number.isSafeInteger(row.usage[field]) && row.usage[field] >= 0)) {
+    result.usage = { prompt: row.usage.prompt, completion: row.usage.completion, total: row.usage.total };
+  }
+  if (Array.isArray(row.sources)) result.sources = row.sources.slice(0, 8).filter(source => typeof source?.title === 'string').map(source => ({
+    title: source.title.slice(0, 240), url: typeof source.url === 'string' ? source.url.slice(0, 2000) : '',
+    updated_at: typeof source.updated_at === 'string' ? source.updated_at.slice(0, 30) : '',
+    source: typeof source.source === 'string' ? source.source.slice(0, 240) : '',
+    season: typeof source.season === 'string' ? source.season.slice(0, 12) : '',
+    stale: source.stale === true,
+  }));
+  if (row.rating === 1 || row.rating === -1) result.rating = row.rating;
+  return result;
 }
 
 function restoredRows(value, convert, limit, newestFirst = false) {

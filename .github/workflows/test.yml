@@ -1,0 +1,60 @@
+name: Tests
+
+on:
+  pull_request:
+  workflow_dispatch:
+  push:
+    branches: [main, 'codex/**']
+
+permissions:
+  contents: read
+
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: go test ./...
+        working-directory: server
+      - run: go test -race ./internal/ai ./internal/server ./internal/data/deltaapi ./internal/openaicompat ./internal/knowledge
+        working-directory: server
+      - run: bash deploy/smoke.sh
+
+  desktop:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm test
+        working-directory: desktop-app
+      - run: node scripts/evaluate-agent.mjs --validate
+        working-directory: desktop-app
+  windows-package:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: desktop-app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: desktop-app/package-lock.json
+      - run: npm ci
+      - run: npm run dist:win
+      - run: npm run smoke:win
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xiaoxiaoxuan-windows
+          path: desktop-app/dist/*-Setup.exe

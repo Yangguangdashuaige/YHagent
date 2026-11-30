@@ -31,6 +31,7 @@ var (
 	reIssuedSession = regexp.MustCompile(`^sess_[0-9a-f]{32}$`)
 	// reUUIDv4 历史客户端本地生成的 UUID v4（version=4、variant=10xx）
 	reUUIDv4 = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+	reTurnID = regexp.MustCompile(`^t_[0-9a-f]{16}$`)
 )
 
 // validSessionID 校验会话标识：只接受服务端签发格式或历史 UUID v4，
@@ -59,9 +60,9 @@ func (s *Server) handleNewSession(w http.ResponseWriter, r *http.Request) {
 	sid := issuedSessionPrefix + hex.EncodeToString(b[:])
 	if uid := uidFromRequest(r); uid != 0 && s.cfg.Auth != nil {
 		if err := s.cfg.Auth.BindSession(sid, uid); err != nil {
-			// 归属失败不阻断签发：会话退化为无主（主令牌客户端同款开放态），
-			// 宁可少一层保护也不能让用户开不了对话；错误进日志由运维排查
 			log.Printf("[server] 会话归属绑定失败 uid=%d: %v", uid, err)
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "会话初始化失败，请稍后再试"})
+			return
 		}
 	}
 	writeJSON(w, http.StatusOK, newSessionResponse{SessionID: sid})

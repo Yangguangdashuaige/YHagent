@@ -91,3 +91,21 @@ test('an old transcriber cannot update or cancel a newer recording', async () =>
   await preview;
   assert.deepEqual(transcript.snapshot(), { id: newId, phase: 'listening', text: '' });
 });
+
+test('voice diagnostics capture milestones once and keep the failure visible', async () => {
+  const stages = [];
+  const transcript = new VoiceTranscript(async () => '查价格', () => {}, (stage, ms) => stages.push({ stage, ms }));
+  const id = transcript.begin('shortcut');
+  assert.equal(transcript.stage(id, 'microphone'), true);
+  assert.equal(transcript.stage(id, 'microphone'), false);
+  assert.equal(transcript.stage(id, 'sample'), true);
+  await transcript.preview(id, 'pcm');
+  assert.equal(transcript.fail(id, '没有录到清晰的语音。'), true);
+  assert.equal(transcript.snapshot().phase, 'error');
+  assert.equal(transcript.snapshot().text, '没有录到清晰的语音。');
+  assert.deepEqual(stages.map(item => item.stage), ['microphone', 'sample', 'preview', 'error']);
+  assert.ok(stages.every(item => Number.isSafeInteger(item.ms) && item.ms >= 0));
+  const newer = transcript.begin('shortcut');
+  assert.equal(transcript.fail(id, '旧录音错误'), false);
+  assert.equal(transcript.snapshot().id, newer);
+});

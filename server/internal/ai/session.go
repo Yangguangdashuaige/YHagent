@@ -2,6 +2,7 @@
 package ai
 
 import (
+	"context"
 	"log"
 	"strings"
 	"sync"
@@ -34,10 +35,10 @@ type Session struct {
 	turnMu            sync.Mutex
 	id                string
 	messages          []chat.ChatCompletionRequestMessage
-	maxKeep           int           // 除 system 消息外最多保留多少条
-	lastActive        time.Time     // 最近活跃（内存空闲清理依据）
-	compactBackoffTil time.Time     // 摘要压缩失败后的退避截止时间（期间跳过压缩）
-	store             SessionStore  // 持久化后端；nil = 纯内存（未启用 SESSION_DB）
+	maxKeep           int          // 除 system 消息外最多保留多少条
+	lastActive        time.Time    // 最近活跃（内存空闲清理依据）
+	compactBackoffTil time.Time    // 摘要压缩失败后的退避截止时间（期间跳过压缩）
+	store             SessionStore // 持久化后端；nil = 纯内存（未启用 SESSION_DB）
 }
 
 // persist 把当前完整历史落库（整轮结束时调用，失败只记日志不阻断对话）
@@ -84,6 +85,34 @@ func newSessionFromStored(id, systemPrompt string, stored []chat.ChatCompletionR
 // 长时间挂起（单轮含工具轮询可能数分钟），SSE 客户端侧早已超时。
 func (s *Session) tryBeginTurn() bool {
 	return s.turnMu.TryLock()
+}
+
+func (s *Session) beginTurn(ctx context.Context, allowWait bool) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if s.tryBeginTurn() {
+		return true
+	}
+	if !allowWait {
+		return false
+	}
+	timer := time.NewTimer(750 * time.Millisecond)
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer timer.Stop()
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-timer.C:
+			return false
+		case <-ticker.C:
+			if s.tryBeginTurn() {
+				return true
+			}
+		}
+	}
 }
 
 // endTurn 结束整轮对话，释放轮转锁
@@ -213,6 +242,25 @@ func (s *Session) snapshot() []chat.ChatCompletionRequestMessage {
 	out = append(out, s.messages[0])
 	out = append(out, s.messages[start:]...)
 	return out
+}
+
+func (s *Session) snapshotForTurn(native bool) []chat.ChatCompletionRequestMessage {
+	if !native {
+		return s.snapshot()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]chat.ChatCompletionRequestMessage(nil), s.messages...)
+}
+
+func (s *Session) clearImages() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for index, message := range s.messages {
+		if role, text, images := messageText(message); role == "user" && images > 0 {
+			s.messages[index] = NewUserMessage(text + "\n（图片只用于当轮分析）")
+		}
+	}
 }
 
 // isToolResultMessage 判断是否为工具结果消息（snapshot 窗口边界与压缩切点共用）

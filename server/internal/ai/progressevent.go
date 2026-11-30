@@ -20,6 +20,7 @@ const (
 	ProgressTrace = "trace"
 	// ProgressClarify ask_user 工具推给前端的候选选项（玩家点选或自定义输入）
 	ProgressClarify = "clarify"
+	ProgressUsage   = "usage"
 )
 
 // PlanStepInfo 计划步骤概要（plan 事件携带）
@@ -32,14 +33,17 @@ type PlanStepInfo struct {
 
 // ProgressEvent 一次执行进度变化（服务端 → 网页端 SSE）
 type ProgressEvent struct {
-	Kind    string            `json:"kind"`                // round / thought / plan / trace / clarify
-	Round   int               `json:"round,omitempty"`     // round：当前 LLM 轮次（1 起）
-	Phase   string            `json:"phase,omitempty"`     // round：thinking / tools
-	Count   int               `json:"count,omitempty"`     // round+tools：本轮工具调用数
-	Text    string            `json:"text,omitempty"`      // thought：推理流分片；clarify：问题文本
-	TraceID string            `json:"trace_id,omitempty"`  // trace：本轮请求标识（trace 未启用为空）
-	Steps   []PlanStepInfo    `json:"steps,omitempty"`     // plan：计划步骤
-	Options []ClarifyOption   `json:"options,omitempty"`   // clarify：候选选项
+	Kind             string          `json:"kind"`               // round / thought / plan / trace / clarify
+	Round            int             `json:"round,omitempty"`    // round：当前 LLM 轮次（1 起）
+	Phase            string          `json:"phase,omitempty"`    // round：thinking / tools
+	Count            int             `json:"count,omitempty"`    // round+tools：本轮工具调用数
+	Text             string          `json:"text,omitempty"`     // thought：推理流分片；clarify：问题文本
+	TraceID          string          `json:"trace_id,omitempty"` // trace：本轮请求标识（trace 未启用为空）
+	Steps            []PlanStepInfo  `json:"steps,omitempty"`    // plan：计划步骤
+	Options          []ClarifyOption `json:"options,omitempty"`  // clarify：候选选项
+	PromptTokens     int64           `json:"prompt_tokens,omitempty"`
+	CompletionTokens int64           `json:"completion_tokens,omitempty"`
+	TotalTokens      int64           `json:"total_tokens,omitempty"`
 }
 
 type progressFuncKey struct{}

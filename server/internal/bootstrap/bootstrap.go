@@ -39,7 +39,8 @@ type Tools struct {
 	// （主服务据此关闭联网知识采纳入库）。
 	ExtraStore *knowledge.ExtraStore
 	// KBLoaded 主索引是否成功加载（决定 search_knowledge 是否已注册）。
-	KBLoaded bool
+	KBLoaded   bool
+	KBWritable bool
 }
 
 // AssembleTools 构造全部业务工具并注册到 reg，返回装配产物。
@@ -55,7 +56,7 @@ func AssembleTools(reg *ai.Registry, aiClient *ai.SeedClient, kbPath, gunpartsPa
 	out := &Tools{}
 
 	// 1. 三角洲数据工具：全用户共享缓存 + singleflight，上游调用量与用户数脱钩
-	deltaClient := deltaapi.NewClient(config.AppConfig.DeltaAPIKey, config.AppConfig.DeltaAPIBase)
+	deltaClient := deltaapi.NewClient(config.AppConfig.DeltaAPIKey, config.AppConfig.DeltaAPIBase).WithSeason(config.AppConfig.DeltaSeason)
 	sharedCache := cache.NewCache()
 	deltaClient.WithCache(sharedCache)
 	deltaapi.RegisterTools(reg, deltaClient)
@@ -103,9 +104,15 @@ func AssembleTools(reg *ai.Registry, aiClient *ai.SeedClient, kbPath, gunpartsPa
 		if reranker != nil {
 			log.Printf("[tools] 知识库检索重排已启用：%s", reranker.Name())
 		}
-		knowledge.RegisterTool(reg, extraStore, aiClient, reranker)
+		var queryEmbedder knowledge.Embedder = aiClient
+		if kbStore.Dimension <= 0 || kbStore.Model != config.AppConfig.DoubaoEmbeddingModel || kbStore.EmbedVer != knowledge.EmbedInputVersion {
+			queryEmbedder = nil
+			log.Printf("[tools] 知识索引模型或格式与当前配置不一致，已启用 BM25 降级")
+		}
+		knowledge.RegisterTool(reg, extraStore, queryEmbedder, reranker)
 		out.ExtraStore = extraStore
 		out.KBLoaded = true
+		out.KBWritable = queryEmbedder != nil && extraStore.CanIngest()
 		log.Printf("[tools] 静态知识库已加载：%d 主切片 + %d 补充切片（%s，%d维）",
 			kbStore.Len(), extraStore.ExtraLen(), kbStore.Model, kbStore.Dimension)
 	}

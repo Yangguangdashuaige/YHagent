@@ -2,7 +2,8 @@
 window.createPetRig = function createPetRig(target, host, loadTexture) {
   const canvas = document.createElement('canvas');
   canvas.className = 'pet-rig';
-  canvas.width = canvas.height = Math.min(360, Math.max(180, Math.round(120 * devicePixelRatio)));
+  const resolution = () => Math.min(360, Math.max(180, Math.round(120 * devicePixelRatio)));
+  canvas.width = canvas.height = resolution();
   const gl = canvas.getContext('webgl', { alpha: true, premultipliedAlpha: false, antialias: true });
   if (!gl) return () => {};
 
@@ -148,6 +149,11 @@ window.createPetRig = function createPetRig(target, host, loadTexture) {
     if (!pose) {
       refresh();
       return;
+    }
+    const size = resolution();
+    if (canvas.width !== size) {
+      canvas.width = canvas.height = size;
+      gl.viewport(0, 0, size, size);
     }
     const dt = previous === undefined ? 1 / 60 : Math.min(0.05, (now - previous) / 1000);
     previous = now;

@@ -4,6 +4,10 @@ const gap = 2;
 const minSideWidth = 230;
 const minVerticalHeight = 90;
 const clamp = (value, min, max) => Math.max(min, Math.min(value, max));
+const tailOffset = (value, extent) => {
+  const inset = Math.min(18, Math.floor(extent / 2));
+  return clamp(value, inset, extent - inset);
+};
 
 export function placeBubble(pet, area) {
   const right = area.x + area.width;
@@ -22,7 +26,7 @@ export function placeBubble(pet, area) {
   if (sideWidth >= minSideWidth) {
     const x = side === 'right' ? petRight + gap : pet.x - gap - sideWidth;
     const y = clamp(pet.y + 76 - height, area.y, bottom - height);
-    const tail = clamp(pet.y + 52 - y, 18, height - 18);
+    const tail = tailOffset(pet.y + 52 - y, height);
     return { side, tail, bounds: { x, y, width: sideWidth, height } };
   }
 
@@ -30,13 +34,13 @@ export function placeBubble(pet, area) {
   const roomBelow = bottom - petBottom - gap;
   const above = roomAbove >= height || (roomBelow < height && roomAbove >= roomBelow);
   const available = above ? roomAbove : roomBelow;
-  const stackHeight = Math.min(height, Math.max(minVerticalHeight, available));
+  const stackHeight = Math.min(height, Math.max(Math.min(height, minVerticalHeight), available));
   const center = Math.round(pet.x + pet.width / 2);
   const x = clamp(center - Math.round(width / 2), area.x, right - width);
   const y = clamp(above ? pet.y - gap - stackHeight : petBottom + gap, area.y, bottom - stackHeight);
   return {
     side: above ? 'above' : 'below',
-    tail: clamp(center - x, 18, width - 18),
+    tail: tailOffset(center - x, width),
     bounds: { x, y, width, height: stackHeight },
   };
 }

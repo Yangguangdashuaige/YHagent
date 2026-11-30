@@ -2,7 +2,10 @@
 package config
 
 import (
+	"fmt"
 	"os"
+	"regexp"
+	"strings"
 
 	"github.com/joho/godotenv"
 )
@@ -31,6 +34,7 @@ type Config struct {
 	// 新增三角洲开放平台配置
 	DeltaAPIKey  string
 	DeltaAPIBase string
+	DeltaSeason  string
 
 	// 悬浮窗配置
 	DefaultOpacity float64
@@ -48,6 +52,21 @@ const DefaultDoubaoBaseURL = "https://ark.cn-beijing.volces.com/api/v3"
 // 推荐在 .env 中用 ARK_EMBEDDING_MODEL 配置自己的 doubao-embedding-vision
 // 在线推理接入点 ID（ep- 开头），建库与线上查询必须走同一接入点。
 const DefaultEmbeddingModel = "doubao-embedding-vision-251215"
+
+const DefaultDeltaSeason = "S12"
+
+var seasonNumber = regexp.MustCompile(`^S[1-9][0-9]?$`)
+
+func NormalizeSeason(value string) (string, error) {
+	value = strings.ToUpper(strings.TrimSpace(value))
+	if value == "" {
+		return DefaultDeltaSeason, nil
+	}
+	if !seasonNumber.MatchString(value) {
+		return "", fmt.Errorf("赛季格式无效，应为 S 加序号，例如 S12")
+	}
+	return value, nil
+}
 
 // VikingDB 重排服务兜底配置。host 用官方 vikingdb-go-sdk knowledge 包文档示例同款
 // （api-knowledgebase.mlp.cn-beijing.volces.com，已实测连通）。
@@ -72,6 +91,10 @@ func getenvOr(keys ...string) string {
 func Load() error {
 	// 加载.env文件，和你现有逻辑一致
 	_ = godotenv.Load()
+	season, err := NormalizeSeason(os.Getenv("DELTA_SEASON"))
+	if err != nil {
+		return err
+	}
 
 	AppConfig = &Config{
 		// 豆包配置：优先 DOUBAO_*，兼容 .env 中实际使用的 ARK_* 命名
@@ -94,6 +117,7 @@ func Load() error {
 		// 三角洲API配置
 		DeltaAPIKey:  os.Getenv("DELTA_API_KEY"),
 		DeltaAPIBase: os.Getenv("DELTA_API_BASE"),
+		DeltaSeason:  season,
 
 		// 默认UI配置
 		DefaultOpacity: 0.8,

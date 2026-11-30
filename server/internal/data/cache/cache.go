@@ -16,9 +16,11 @@ const evictBatch = 64
 
 // item 缓存条目
 type item struct {
-	value      interface{}
-	expireTime time.Time
-	lastAccess time.Time
+	value       interface{}
+	expireTime  time.Time
+	retainUntil time.Time
+	storedAt    time.Time
+	lastAccess  time.Time
 }
 
 // Cache 内存缓存实例，线程安全
@@ -48,13 +50,20 @@ func NewCacheWithMax(max int) *Cache {
 
 // Set 设置缓存，expire为过期时长
 func (c *Cache) Set(key string, value interface{}, expire time.Duration) {
+	c.SetWithFallback(key, value, expire, 0)
+}
+
+// SetWithFallback retains stale data separately from the normal freshness window.
+func (c *Cache) SetWithFallback(key string, value interface{}, expire, fallback time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := time.Now()
 	c.items[key] = &item{
-		value:      value,
-		expireTime: now.Add(expire),
-		lastAccess: now,
+		value:       value,
+		expireTime:  now.Add(expire),
+		retainUntil: now.Add(expire + fallback),
+		storedAt:    now,
+		lastAccess:  now,
 	}
 	// 超出容量：先淘汰已过期条目，仍超限时按最久未访问淘汰
 	if len(c.items) > c.maxEntries {
@@ -67,34 +76,41 @@ func (c *Cache) Set(key string, value interface{}, expire time.Duration) {
 
 // Get 获取缓存，命中返回值和true，未命中/过期返回nil和false；命中时刷新访问时间
 func (c *Cache) Get(key string) (interface{}, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	it, ok := c.items[key]
-	if !ok {
-		return nil, false
-	}
-	now := time.Now()
-	// 过期直接返回未命中并顺手删除
-	if now.After(it.expireTime) {
-		delete(c.items, key)
-		return nil, false
-	}
-	it.lastAccess = now
-	return it.value, true
+	value, _, ok := c.GetWithTime(key)
+	return value, ok
 }
 
-// GetStale 返回条目即使已过期（stale-while-error 兜底用）：
-// 上游接口失败时回吐过期数据远好于直接报错——价格/密码这类数据
-// "10 分钟前的值"几乎总是好于"没有值"。返回值标注是否已过期。
-func (c *Cache) GetStale(key string) (interface{}, bool) {
+// GetWithTime returns a fresh entry and its original write time.
+func (c *Cache) GetWithTime(key string) (interface{}, time.Time, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	it, ok := c.items[key]
 	if !ok {
-		return nil, false
+		return nil, time.Time{}, false
 	}
-	it.lastAccess = time.Now()
-	return it.value, true
+	now := time.Now()
+	if !now.Before(it.retainUntil) {
+		delete(c.items, key)
+		return nil, time.Time{}, false
+	}
+	if !now.Before(it.expireTime) {
+		return nil, time.Time{}, false
+	}
+	it.lastAccess = now
+	return it.value, it.storedAt, true
+}
+
+// GetStale returns only an expired entry still within its fallback window.
+func (c *Cache) GetStale(key string) (interface{}, time.Time, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	it, ok := c.items[key]
+	now := time.Now()
+	if !ok || now.Before(it.expireTime) || !now.Before(it.retainUntil) {
+		return nil, time.Time{}, false
+	}
+	it.lastAccess = now
+	return it.value, it.storedAt, true
 }
 
 // Delete 删除缓存条目
@@ -115,7 +131,7 @@ func (c *Cache) Len() int {
 func (c *Cache) evictExpiredLocked(now time.Time) int {
 	removed := 0
 	for k, v := range c.items {
-		if now.After(v.expireTime) {
+		if !now.Before(v.retainUntil) {
 			delete(c.items, k)
 			removed++
 		}

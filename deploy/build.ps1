@@ -78,6 +78,7 @@ Copy-Item (Join-Path $deployDir 'install.sh')      $stage
 Copy-Item (Join-Path $deployDir 'update.sh')       $stage
 Copy-Item (Join-Path $deployDir 'Caddyfile')       $stage
 Copy-Item (Join-Path $serverDir '.env.example')    $stage
+Copy-Item (Join-Path $PSScriptRoot 'healthcheck.sh') $stage
 
 # 运行时数据文件（产物不进 git，必须随包分发）：
 #   data/index.gob          知识库主索引（go run ./cmd/indexer 生成）

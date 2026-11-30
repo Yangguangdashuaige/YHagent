@@ -122,10 +122,11 @@ type Facade struct {
 // NewFacade 创建门面实例（llm 通常为 *ai.SeedClient；tools 为装配完成的
 // Agent 工具注册中心，门面按名字分拣——客户端工具名优先于服务端注册名）。
 func NewFacade(llm LLMStreamer, tools *ai.Registry, cfg Config) *Facade {
+	cfg = cfg.withDefaults()
 	return &Facade{
 		llm:    llm,
 		tools:  tools,
-		cfg:    cfg.withDefaults(),
+		cfg:    cfg,
 		relays: newRelayStore(cfg.PendingTTL),
 	}
 }
@@ -154,6 +155,7 @@ type TurnResult struct {
 
 // ErrRelayBusy 影子回合已有续轮在执行（客户端不应并发续轮，属协议异常）
 var ErrRelayBusy = errors.New("该回合已在处理中，请勿并发续轮")
+var ErrRelayOwner = errors.New("该工具回执不属于当前会话")
 
 // RunTurn 跑完一次门面回合。req 为解析后的 Chat Completions 请求；
 // 返回终态由 HTTP 层写出（finish chunk + usage chunk + [DONE]）。
@@ -176,7 +178,12 @@ func (f *Facade) RunTurn(ctx context.Context, req ChatRequest, ev TurnEvents) (r
 		turnID = newFacadeTurnID()
 	}
 
-	msgs, isResume, daily, delivered := f.resolveContext(history, req.DesktopStream)
+	owner := relayOwner{uid: ai.UIDFromContext(ctx), sessionID: req.SessionID}
+	msgs, isResume, daily, delivered, err := f.resolveContext(history, req.DesktopStream, owner)
+	if err != nil {
+		span.End(err.Error())
+		return ret, err
+	}
 	withDetails := clientHasDetails(req)
 	clientNames := clientToolNames(req)
 
@@ -367,7 +374,7 @@ func (f *Facade) RunTurn(ctx context.Context, req ChatRequest, ev TurnEvents) (r
 			snapshot := make([]chat.ChatCompletionRequestMessage, len(msgs))
 			copy(snapshot, msgs)
 			snapshot[assistantAt] = ai.NewAssistantMessageWithToolCalls(assistantText, pendingCalls)
-			f.relays.save(turnID, snapshot, relayCalls, daily, finalReply)
+			f.relays.save(turnID, owner, snapshot, relayCalls, daily, finalReply)
 			span.Answer(strings.TrimSpace(answer.String() + "\n" + strings.Join(spoken, "\n")))
 			log.Printf("[openaicompat] 回合 %s 中继 %d 个客户端工具（服务端工具 %d 个已就地执行）",
 				turnID, len(clientCalls), len(serverCalls))
@@ -398,7 +405,7 @@ const sessionIDForFacade = "coopanion"
 // resolveContext 组装本轮起跑上下文。续轮命中影子回合时返回其快照并按
 // wire→原生 id 映射合并客户端回执；否则（新回合 / pending 丢失降级）
 // 按客户端历史原样重建。
-func (f *Facade) resolveContext(history ParsedHistory, desktopStream bool) ([]chat.ChatCompletionRequestMessage, bool, []deltaapi.DailyKeyPrices, bool) {
+func (f *Facade) resolveContext(history ParsedHistory, desktopStream bool, owner relayOwner) ([]chat.ChatCompletionRequestMessage, bool, []deltaapi.DailyKeyPrices, bool, error) {
 	system := fuseSystemPrompt(f.cfg, history.SystemText)
 	if desktopStream {
 		system = fuseStreamDesktopPrompt(f.cfg, history.SystemText)
@@ -408,24 +415,30 @@ func (f *Facade) resolveContext(history ParsedHistory, desktopStream bool) ([]ch
 	// 续轮识别：消息末尾是 tool 回执（yhx_ 前缀）
 	relayTurnID := relayReceiptTurnID(history.Messages)
 	if relayTurnID == "" {
-		return base, false, nil, false
+		return base, false, nil, false, nil
 	}
-	stored, ok := f.relays.take(relayTurnID)
-	if !ok {
+	stored, err := f.relays.take(relayTurnID, owner)
+	if err != nil {
+		return nil, false, nil, false, err
+	}
+	if stored == nil {
 		// 影子回合丢失（服务重启 / TTL 过期）：降级按客户端历史重建——
 		// 历史里的 assistant.tool_calls 与 tool 回执（重写 id）天然配对完整，
 		// 模型只是看不到服务端工具痕迹，可能重查一次工具，可接受
 		eventlog.EmitWith(eventlog.LevelWarn, eventlog.EvtAgentTurnInterrupted, relayTurnID, sessionIDForFacade, map[string]any{
 			"reason": "影子回合丢失，降级重建上下文",
 		})
-		return base, false, nil, false
+		return base, false, nil, false, nil
 	}
 	// 合并客户端回执：按重写 id（wire）映射回模型原生 id（orig）后追加，
 	// 保证与影子上下文里 assistant.tool_calls 的配对完整；客户端漏回执的
 	// 调用补错误占位（协议要求一次全回执，防御异构客户端）。
 	received := make(map[string]string, len(stored.relays))
 	for _, m := range trailingToolReceipts(history.Messages) {
-		received[toolCallIDOf(m)] = messageContentText(m)
+		id := toolCallIDOf(m)
+		if _, exists := received[id]; !exists {
+			received[id] = messageContentText(m)
+		}
 	}
 	msgs := append([]chat.ChatCompletionRequestMessage{}, stored.messages...)
 	merged := 0
@@ -439,7 +452,7 @@ func (f *Facade) resolveContext(history ParsedHistory, desktopStream bool) ([]ch
 	}
 	log.Printf("[openaicompat] 影子回合 %s 唤醒（回执 %d/%d）", relayTurnID, merged, len(stored.relays))
 	delivered := stored.finalReply && len(stored.relays) == 1 && petReplyDelivered(received[stored.relays[0].wireID])
-	return msgs, true, stored.daily, delivered
+	return msgs, true, stored.daily, delivered, nil
 }
 
 // toolsetFor 组装本轮下发给模型的工具集：服务端工具（剔除 ask_user——
@@ -565,11 +578,18 @@ type relayCall struct {
 
 // relayTurn 一个挂起的影子回合。
 type relayTurn struct {
+	owner      relayOwner
+	consumed   bool
 	daily      []deltaapi.DailyKeyPrices
 	finalReply bool
 	messages   []chat.ChatCompletionRequestMessage // 影子上下文（不含客户端回执）
 	relays     []relayCall                         // 待回执清单（wire→orig 映射）
 	expires    time.Time
+}
+
+type relayOwner struct {
+	uid       int64
+	sessionID string
 }
 
 // relayStore 影子回合存储：内存 map + TTL 后台清理（复刻会话管理器的模式）。
@@ -590,21 +610,32 @@ func newRelayStore(ttl time.Duration) *relayStore {
 	return s
 }
 
-func (s *relayStore) save(turnID string, messages []chat.ChatCompletionRequestMessage, relays []relayCall, daily []deltaapi.DailyKeyPrices, finalReply bool) {
+func (s *relayStore) save(turnID string, owner relayOwner, messages []chat.ChatCompletionRequestMessage, relays []relayCall, daily []deltaapi.DailyKeyPrices, finalReply bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.turns[turnID] = &relayTurn{messages: messages, relays: relays, daily: daily, finalReply: finalReply, expires: time.Now().Add(s.ttl)}
+	s.turns[turnID] = &relayTurn{owner: owner, messages: messages, relays: relays, daily: daily, finalReply: finalReply, expires: time.Now().Add(s.ttl)}
 }
 
-// take 取出并删除影子回合（消费即删：继续跑出新的客户端工具调用会存新回合）。
-func (s *relayStore) take(turnID string) (*relayTurn, bool) {
+// take consumes the payload once and retains its ownership marker until expiry.
+func (s *relayStore) take(turnID string, owner relayOwner) (*relayTurn, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	t, ok := s.turns[turnID]
-	if ok {
-		delete(s.turns, turnID)
+	t := s.turns[turnID]
+	if t == nil {
+		return nil, nil
 	}
-	return t, ok
+	if !time.Now().Before(t.expires) {
+		delete(s.turns, turnID)
+		return nil, nil
+	}
+	if t.owner != owner {
+		return nil, ErrRelayOwner
+	}
+	if t.consumed {
+		return nil, ErrRelayBusy
+	}
+	s.turns[turnID] = &relayTurn{owner: owner, expires: t.expires, consumed: true}
+	return t, nil
 }
 
 func (s *relayStore) cleanupLoop() {

@@ -190,9 +190,8 @@ func compactCut(msgs []chat.ChatCompletionRequestMessage, budget int) int {
 
 // compactIfNeeded 在请求开始时检查会话 token 预算，超限则压缩旧消息为滚动摘要。
 // 任何失败只记日志不影响主流程；预算未配置时为 no-op。
-func (a *Agent) compactIfNeeded(ctx context.Context, s *Session, span *trace.Span) {
-	budget := SessionTokenBudget
-	if budget <= 0 {
+func (a *Agent) compactIfNeeded(ctx context.Context, s *Session, span *trace.Span, budget int) {
+	if budget <= 0 || a.client == nil {
 		return
 	}
 	if s.compactBlocked() {
@@ -230,6 +229,41 @@ func (a *Agent) compactIfNeeded(ctx context.Context, s *Session, span *trace.Spa
 	span.NoteCompact(k, before, after, ms)
 	log.Printf("[session] 会话 %s 上下文压缩：%d 条消息 → 1 条摘要，估算 token %d → %d（耗时 %dms）",
 		s.ID(), k, before, after, ms)
+}
+
+// fitRecentTurns keeps the complete current turn and adds earlier turns only
+// when they fit. A persisted summary can survive trimming recent tool output.
+func fitRecentTurns(messages []chat.ChatCompletionRequestMessage, budget int) []chat.ChatCompletionRequestMessage {
+	if len(messages) <= 2 || budget <= 0 {
+		return messages
+	}
+	start, total, current := len(messages)-1, 0, true
+	for i := len(messages) - 1; i > 0; i-- {
+		if isSummaryMessage(messages[i]) {
+			break
+		}
+		total += estimateMessageTokens(messages[i])
+		role, text, _ := messageText(messages[i])
+		if role != "user" || strings.HasPrefix(text, desktopImageMarker) {
+			continue
+		}
+		if !current && total > budget {
+			break
+		}
+		start, current = i, false
+	}
+	if start <= 1 {
+		return messages
+	}
+	remaining := 0
+	for _, message := range messages[start:] {
+		remaining += estimateMessageTokens(message)
+	}
+	trimmed := []chat.ChatCompletionRequestMessage{messages[0]}
+	if isSummaryMessage(messages[1]) && remaining+estimateMessageTokens(messages[1]) <= budget {
+		trimmed = append(trimmed, messages[1])
+	}
+	return append(trimmed, messages[start:]...)
 }
 
 // summarizeHistory 把一段历史消息（可能首条已是旧摘要）压缩成一份新摘要。

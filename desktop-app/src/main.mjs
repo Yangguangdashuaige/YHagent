@@ -1,10 +1,11 @@
-import { app, BrowserWindow, clipboard, desktopCapturer, globalShortcut, ipcMain, Menu, nativeImage, safeStorage, screen, Tray } from 'electron';
+import { app, BrowserWindow, clipboard, desktopCapturer, globalShortcut, ipcMain, Menu, nativeImage, safeStorage, screen, shell, Tray } from 'electron';
 import { mkdirSync } from 'node:fs';
 import { readFile, writeFile, rename } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { join, resolve } from 'node:path';
 import { PetRuntime } from './runtime.mjs';
-import { checkYHagent, connectYHagent, demoAdapter, normalizeEndpoint } from './yhagent.mjs';
+import { accountMemories, checkDesktopYHagent, connectDesktopYHagent, demoAdapter, desktopAction, normalizeEndpoint } from './yhagent.mjs';
 import { availableSpeech, OfflineSpeech } from './speech.mjs';
 import { BilibiliLive, credentials } from './bilibili.mjs';
 import { ObsOverlay } from './overlay.mjs';
@@ -32,11 +33,15 @@ let lastPetting = 0;
 let panel;
 let bubble;
 let bubbleAnchor;
+let lastBubbleBounds;
 let tray;
 let config;
 let settingsPath;
 let runtime;
 let journal;
+let serverSession;
+let liveServerSession;
+let loadoutDraft;
 let quitting = false;
 let saveQueue = Promise.resolve();
 let bubbleTimer;
@@ -56,7 +61,14 @@ const overlay = new ObsOverlay();
 const modelsDir = process.env.YHAGENT_MODELS_DIR || (app.isPackaged ? join(process.resourcesPath, 'speech-models') :
   fileURLToPath(new URL('../.models/', import.meta.url)));
 const speech = new OfflineSpeech(modelsDir);
-const transcript = new VoiceTranscript(samples => speech.recognize(samples), () => { if (runtime) publish(); });
+const voiceStages = { microphone: '麦克风就绪', sample: '收到音频', preview: '首段转录', ready: '转录完成', error: '录音失败' };
+const voiceFailures = {
+  short: '录音太短，按住说话后再松开。', silent: '没有录到清晰的语音。',
+  permission: '麦克风权限被拒绝，请检查 Windows 隐私设置。', missing: '找不到可用的麦克风。',
+  starting: '麦克风还没准备好，请再试一次。', asr: '本地语音识别失败。', empty: '没有识别到语音。',
+};
+const transcript = new VoiceTranscript(samples => speech.recognize(samples), () => { if (runtime) publish(); },
+  (stage, elapsed) => runtime?.noteVoice(voiceStages[stage], elapsed));
 const live = new BilibiliLive({
   status(phase, message) {
     liveState = { ...liveState, phase, message };
@@ -109,7 +121,7 @@ function narration(reply) {
 function publish(snapshot) {
   const state = displayState(snapshot);
   motionContext = state;
-  if (!state.active) journal?.remember(config.url, runtime.archive());
+  if (!state.active) rememberConversation();
   for (const window of [pet, panel, bubble]) {
     if (window && !window.isDestroyed()) window.webContents.send('pet:update', state);
   }
@@ -193,10 +205,15 @@ function connectionInput(input) {
 
 async function saveConnection(input) {
   const { url, token } = connectionInput(input);
-  const changed = url !== config.url;
+  const changed = url !== config.url || token !== config.token;
+  if (!changed) return;
+  runtime.cancel();
   await storeSettings({ ...config, url, token });
-  if (changed) attachment = undefined;
-  runtime.setAdapter(onlineAdapter());
+  attachment = undefined;
+  serverSession = undefined;
+  liveServerSession = undefined;
+  loadoutDraft = undefined;
+  runtime.setAdapter(onlineAdapter(), { clearConversation: true });
   publish();
 }
 
@@ -224,20 +241,62 @@ function snapBubble() {
   const anchor = pet.getBounds();
   const area = screen.getDisplayMatching(anchor).workArea;
   const { side, tail, bounds } = placeBubble(anchor, area);
-  bubble.setBounds(bounds);
+  if (!lastBubbleBounds || Object.keys(bounds).some(field => bounds[field] !== lastBubbleBounds[field])) {
+    bubble.setBounds(bounds);
+    lastBubbleBounds = bounds;
+  }
   if (side === bubbleAnchor?.side && tail === bubbleAnchor.tail) return;
   bubbleAnchor = { side, tail };
   bubble.webContents.send('pet:bubble-anchor', bubbleAnchor);
 }
 
+function conversationScope() {
+  if (!config.url || !config.token) return config.url;
+  return createHash('sha256').update(config.url).update('\0').update(config.token).digest('hex');
+}
+
+function rememberConversation() {
+  journal?.remember(conversationScope(), { ...runtime.archive(), serverSession, liveServerSession, loadoutDraft });
+}
+
+async function saveServerSession(id, source, scope) {
+  if (scope !== conversationScope()) throw new Error('连接设置已切换。');
+  if (!/^sess_[a-f0-9]{32}$/.test(id)) throw new Error('服务没有签发有效的会话。');
+  const session = source === 'live' ? (liveServerSession ??= id) : (serverSession ??= id);
+  rememberConversation();
+  await journal.flush();
+  return session;
+}
+
 function onlineAdapter() {
   if (!config.url) return demoAdapter;
-  const online = connectYHagent({
+  const scope = conversationScope();
+  const online = connectDesktopYHagent({
     ...config,
+    getSession: source => scope === conversationScope() ? (source === 'live' ? liveServerSession : serverSession) : undefined,
+    saveSession: (id, source) => saveServerSession(id, source, scope),
     allowScreen: () => config.screenRead && !config.gaming,
     allowMotion: canMovePet,
   });
   return input => input.source === 'touch' ? demoAdapter(input) : online(input);
+}
+
+function normalizeLoadout(input) {
+  if (!input || !Number.isSafeInteger(input.minimum) || input.minimum < 1500 || input.minimum > 780000 ||
+      (input.cash_budget !== undefined && (!Number.isSafeInteger(input.cash_budget) || input.cash_budget < 0 || input.cash_budget > 1_000_000_000)) ||
+      !Array.isArray(input.owned) || input.owned.length > 36 || !Array.isArray(input.locked) || input.locked.length > 16) return;
+  if (!input.owned.every(name => typeof name === 'string' && name.trim() && name.length <= 80) ||
+      !input.locked.every(row => typeof row?.type === 'string' && row.type.trim() && row.type.length <= 40 &&
+        typeof row.name === 'string' && row.name.trim() && row.name.length <= 80)) return;
+  return { minimum: input.minimum, cash_budget: input.cash_budget, owned: input.owned.map(name => name.trim()),
+    locked: input.locked.map(row => ({ type: row.type.trim(), name: row.name.trim() })) };
+}
+
+function canOpenSource(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && !url.username && !url.password && Boolean(url.hostname);
+  } catch { return false; }
 }
 
 async function screenImage(display, signal) {
@@ -286,7 +345,7 @@ function createWindows() {
   pet = new BrowserWindow({
     width: 158, height: 156, x: work.x + work.width - 185, y: work.y + work.height - 169,
     transparent: true, frame: false, hasShadow: false, resizable: false, skipTaskbar: true,
-    alwaysOnTop: true, show: false, webPreferences, icon,
+    alwaysOnTop: true, focusable: false, show: false, webPreferences, icon,
   });
   panel = new BrowserWindow({
     width: 454, height: 625, minWidth: 300, minHeight: 350,
@@ -627,11 +686,56 @@ function bindIpc() {
   bind('discard', ['panel'], () => { attachment = undefined; });
   bind('choose', ['panel'], (id, option) => { transcript.cancel(); stopNarration(); runtime.choose(id, option); });
   bind('cancel', ['panel'], () => { transcript.cancel(); stopNarration(); runtime.cancel(); });
+  bind('open-source', ['panel'], async (id, index) => {
+    if (!Number.isSafeInteger(index) || index < 0) return;
+    const source = runtime.snapshot().messages.find(message => message.id === id)?.sources?.[index];
+    if (canOpenSource(source?.url)) await shell.openExternal(source.url);
+  });
+  bind('feedback', ['panel'], async (id, rating) => {
+    const reply = runtime.snapshot().messages.find(message => message.id === id);
+    if (!config.url || !reply?.traceId || !reply.sessionId || reply.status !== 'done' || ![1, -1].includes(rating)) {
+      return { ok: false, error: '当前回答暂不能反馈。' };
+    }
+    try {
+      await desktopAction(config, 'feedback', { trace_id: reply.traceId, session_id: reply.sessionId, rating });
+      runtime.markFeedback(id, rating);
+      return { ok: true };
+    } catch (error) { return { ok: false, error: error.message }; }
+  });
+  bind('loadout-draft', ['panel'], () => loadoutDraft);
+  bind('memory', ['panel'], async (method, key, value) => {
+    if (!config.url || !config.token || !['GET', 'PUT', 'DELETE'].includes(method)) return { ok: false, error: '请使用账号令牌连接。' };
+    if (method !== 'GET' && (typeof key !== 'string' || !/^[a-z0-9_]{1,64}$/.test(key) ||
+        (method === 'PUT' && (typeof value !== 'string' || !value.trim() || Buffer.byteLength(value) > 200)))) {
+      return { ok: false, error: '名称限小写英文字母、数字和下划线，内容最多 200 字节。' };
+    }
+    const scope = conversationScope();
+    try {
+      const result = await accountMemories(config, method, method === 'GET' ? undefined : key, value);
+      if (scope !== conversationScope()) throw new Error('连接设置已切换。');
+      return { ok: true, memories: result };
+    } catch (error) { return { ok: false, error: error.message }; }
+  });
+  bind('loadout-compare', ['panel'], async input => {
+    const constraints = normalizeLoadout(input);
+    if (!constraints) return { ok: false, error: '请检查门槛、现金上限和锁定项。' };
+    if (!config.url) return { ok: false, error: '连接 YHagent 后可查询配装报价。' };
+    const scope = conversationScope();
+    const connection = config;
+    loadoutDraft = constraints;
+    rememberConversation();
+    try {
+      const id = serverSession ?? await saveServerSession((await desktopAction(connection, 'session', {})).session_id, 'user', scope);
+      const result = await desktopAction(connection, 'loadout', { session_id: id, constraints });
+      if (scope !== conversationScope()) throw new Error('连接设置已切换。');
+      return { ok: true, result };
+    } catch (error) { return { ok: false, error: error.message }; }
+  });
   bind('settings', ['panel'], input => serialize(() => saveConnection(input)));
   bind('connection-test', ['panel'], async input => {
     try {
       const connection = connectionInput(input);
-      return { ok: true, model: await checkYHagent(connection) };
+      return { ok: true, model: await checkDesktopYHagent(connection) };
     } catch (error) { return { ok: false, message: error.message }; }
   });
   bind('preferences', ['panel'], input => serialize(() => setPreferences(input)));
@@ -648,6 +752,13 @@ function bindIpc() {
     return transcript.begin(source);
   });
   bind('voice-preview', ['panel'], (samples, id) => transcript.preview(id, samples));
+  bind('voice-stage', ['panel'], (id, stage) => {
+    if (stage === 'microphone' || stage === 'sample') return transcript.stage(id, stage);
+    if (Object.hasOwn(voiceFailures, stage) && transcript.fail(id, voiceFailures[stage])) {
+      clearTimeout(transcriptTimer);
+      transcriptTimer = setTimeout(() => transcript.cancel(id), 2800);
+    }
+  });
   bind('voice-end', ['panel'], id => { if (Number.isSafeInteger(id)) transcript.cancel(id); });
   bind('voice-recognize', ['panel'], async (samples, _source, id) => {
     try {
@@ -659,10 +770,9 @@ function bindIpc() {
         transcriptTimer = setTimeout(() => transcript.cancel(id), 1200);
         return { ok: true, text, sent: true };
       }
-      transcript.cancel(id);
+      if (text) transcript.cancel(id);
       return { ok: true, text };
     } catch (error) {
-      transcript.cancel(id);
       return { ok: false, message: error.message };
     }
   });
@@ -713,9 +823,12 @@ if (!app.requestSingleInstanceLock()) {
     settingsPath = join(app.getPath('userData'), 'connection.json');
     config = await loadSettings();
     journal = new ConversationJournal(join(app.getPath('userData'), 'conversation.json'));
-    const saved = await journal.load();
-    if (saved.scope !== config.url) saved.history = [];
-    if (config.station === undefined && saved.scope === config.url && Array.isArray(saved.messages)) {
+    const storedConversation = await journal.load();
+    const saved = storedConversation.scope === conversationScope() ? storedConversation : {};
+    serverSession = /^sess_[a-f0-9]{32}$/.test(saved.serverSession) ? saved.serverSession : undefined;
+    liveServerSession = /^sess_[a-f0-9]{32}$/.test(saved.liveServerSession) ? saved.liveServerSession : undefined;
+    loadoutDraft = normalizeLoadout(saved.loadoutDraft);
+    if (config.station === undefined && Array.isArray(saved.messages)) {
       const lastPosition = saved.messages.filter(row => row?.role === 'user' && typeof row.text === 'string')
         .map(row => petPositionCommand(row.text)).findLast(Boolean);
       if (lastPosition?.type === 'stay' && lastPosition.to !== 'here') {

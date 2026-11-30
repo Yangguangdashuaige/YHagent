@@ -74,7 +74,7 @@ func (s *Store) Len() int {
 // Search 用一条查询向量检索最相似的 k 个切片
 func (s *Store) Search(query Vec32, k int) []Hit {
 	n := len(s.Chunks)
-	if n == 0 || len(query) == 0 {
+	if n == 0 || !validQueryVector(query, s.Dimension) {
 		return nil
 	}
 	if k <= 0 || k > n {
@@ -93,6 +93,20 @@ func (s *Store) Search(query Vec32, k int) []Hit {
 	}
 	return hits
 }
+
+func validQueryVector(query Vec32, dimension int) bool {
+	if dimension <= 0 || len(query) != dimension {
+		return false
+	}
+	var sum float64
+	for _, value := range query {
+		v := float64(value)
+		sum += v * v
+	}
+	return sum > 0 && sum <= math.MaxFloat32
+}
+
+func (s *Store) VectorDimension() int { return s.Dimension }
 
 // ---- 混合检索：向量 + BM25 双通道 RRF 融合 ----
 
@@ -205,6 +219,9 @@ func BuildStore(model string, chunks []Chunk, vectors []Vec32) (*Store, error) {
 		if len(v) != dim {
 			return nil, fmt.Errorf("第%d个向量维度=%d，与首个向量维度%d不一致", i, len(v), dim)
 		}
+		if !validQueryVector(v, dim) {
+			return nil, fmt.Errorf("第%d个向量为空或含非有限数值", i)
+		}
 		normalized[i] = normalize(v)
 	}
 	if dim == 0 {
@@ -237,7 +254,23 @@ func DecodeGOB(data []byte) (*Store, error) {
 	if s.ChunkCount != len(s.Chunks) {
 		return nil, fmt.Errorf("知识库索引计数异常(记录%d/实际%d)，请重新建库", s.ChunkCount, len(s.Chunks))
 	}
+	if !s.vectorsUsable() {
+		s.Dimension = 0
+		s.Vectors = nil
+	}
 	return &s, nil
+}
+
+func (s *Store) vectorsUsable() bool {
+	if len(s.Vectors) != len(s.Chunks) {
+		return false
+	}
+	for _, vector := range s.Vectors {
+		if !validQueryVector(vector, s.Dimension) {
+			return false
+		}
+	}
+	return true
 }
 
 // normalize 返回 L2 归一化后的新向量；零向量原样返回

@@ -124,7 +124,8 @@ if (view === 'pet') {
     card.dataset.kind = preview ? 'voice' : 'reply';
     caption.hidden = !preview;
     if (preview) {
-      caption.textContent = preview.phase === 'ready' ? '已转录' : preview.phase === 'recognizing' ? '正在确认转录…' : '正在听…';
+      caption.textContent = preview.phase === 'error' ? '录音未完成' : preview.phase === 'ready' ? '已转录' :
+        preview.phase === 'recognizing' ? '正在确认转录…' : '正在听…';
       writer.set(preview.text, 'voice:' + preview.id, false);
       text.scrollTop = text.scrollHeight;
       hint.hidden = true;
@@ -167,6 +168,7 @@ if (view === 'pet') {
   let lastAppId;
   let binding = false;
   let savingBinding = false;
+  let loadedDraft = false;
 
   function scrollIfFollowing() {
     const following = messageScroll.scrollHeight - messageScroll.scrollTop - messageScroll.clientHeight < 70;
@@ -182,6 +184,16 @@ if (view === 'pet') {
     if (name === 'chat') {
       messageScroll.scrollTop = messageScroll.scrollHeight;
       prompt.focus();
+    }
+    if (name === 'loadout' && !loadedDraft) {
+      loadedDraft = true;
+      void bridge.loadoutDraft().then(draft => {
+        if (!draft) return;
+        byId('loadout-minimum').value = draft.minimum;
+        byId('loadout-budget').value = draft.cash_budget ?? '';
+        byId('loadout-owned').value = draft.owned.join('\n');
+        byId('loadout-locked').value = draft.locked.map(item => `${item.type}＝${item.name}`).join('\n');
+      });
     }
   }
 
@@ -221,10 +233,14 @@ if (view === 'pet') {
         const options = document.createElement('div');
         options.className = 'options';
         const note = document.createElement('small');
-        element.append(text, details, options, note);
+        const sources = document.createElement('ul');
+        sources.className = 'answer-sources';
+        const feedback = document.createElement('div');
+        feedback.className = 'answer-feedback';
+        element.append(text, details, options, sources, note, feedback);
         messageList.append(element);
         row = {
-          element, text, details, options, note,
+          element, text, details, options, note, sources, feedback,
           writer: window.createPetTypewriter(value => {
             const follow = scrollIfFollowing();
             text.textContent = value;
@@ -270,6 +286,47 @@ if (view === 'pet') {
           button.addEventListener('click', () => { void bridge.choose(message.id, option); });
           return button;
         }));
+      }
+      const evidenceKey = JSON.stringify(message.sources ?? []);
+      if (row.evidenceKey !== evidenceKey) {
+        row.evidenceKey = evidenceKey;
+        row.sources.replaceChildren(...(message.sources ?? []).map((source, index) => {
+          const item = document.createElement('li');
+          const caption = [source.source, source.season, source.updated_at, source.stale ? '历史缓存' : ''].filter(Boolean).join(' · ');
+          if (source.url.startsWith('https://')) {
+            const link = document.createElement('button');
+            link.type = 'button';
+            link.textContent = source.title;
+            link.addEventListener('click', () => { void bridge.openSource(message.id, index); });
+            item.append(link);
+          } else item.append(document.createTextNode(source.title));
+          if (caption) item.append(document.createTextNode(' · ' + caption));
+          return item;
+        }));
+      }
+      const canRate = message.status === 'done' && Boolean(message.traceId && message.sessionId && message.text);
+      if (canRate && row.feedback.childElementCount === 0) {
+        const notice = document.createElement('small');
+        notice.setAttribute('role', 'status');
+        const buttons = [1, -1].map(rating => {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.textContent = rating === 1 ? '有帮助' : '需改进';
+          button.addEventListener('click', async () => {
+            if (row.ratingPending) return;
+            row.ratingPending = true;
+            try {
+              const result = await bridge.feedback(message.id, rating);
+              notice.textContent = result.ok ? '已反馈' : result.error;
+            } finally { row.ratingPending = false; }
+          });
+          return button;
+        });
+        row.feedback.append(...buttons, notice);
+      }
+      if (canRate) {
+        row.feedback.children[0].setAttribute('aria-pressed', String(message.rating === 1));
+        row.feedback.children[1].setAttribute('aria-pressed', String(message.rating === -1));
       }
     }
     if (nearBottom) messageScroll.scrollTop = messageScroll.scrollHeight;
@@ -386,16 +443,119 @@ if (view === 'pet') {
     if (saving) return;
     saving = true;
     status.textContent = '';
+    const changing = connection.url.trim() !== latest?.connection.url || Boolean(connection.token.trim());
     try {
       const result = await bridge.save(connection);
       status.textContent = result.ok ? (connection.url.trim() ? '已保存连接。' : '已切换到本地演示。') : result.message;
-      if (result.ok) tokenField.value = '';
+      if (result.ok) {
+        tokenField.value = '';
+        if (changing) {
+          loadedDraft = false;
+          byId('loadout-form').reset();
+          byId('loadout-results').replaceChildren();
+          byId('loadout-status').textContent = '';
+          byId('memory-list').replaceChildren();
+          byId('memory-form').reset();
+          byId('memory-status').textContent = '';
+          byId('account-memory').open = false;
+        }
+      }
     } finally {
       saving = false;
     }
   }
 
   for (const tab of tabs) tab.addEventListener('click', () => selectTab(tab.dataset.tab));
+  const memoryList = byId('memory-list');
+  const memoryStatus = byId('memory-status');
+  const memoryForm = byId('memory-form');
+  async function refreshMemory() {
+    memoryStatus.textContent = '正在读取账号偏好…';
+    memoryList.replaceChildren();
+    const result = await bridge.memories();
+    if (!result.ok) { memoryStatus.textContent = result.error; return; }
+    memoryStatus.textContent = result.memories?.length ? '' : '还没有账号偏好。';
+    for (const entry of result.memories ?? []) {
+      const item = document.createElement('li');
+      const row = document.createElement('div');
+      row.className = 'control-row';
+      const edit = document.createElement('button');
+      edit.textContent = '编辑';
+      edit.addEventListener('click', () => {
+        byId('memory-key').value = entry.key;
+        byId('memory-value').value = entry.value;
+        byId('memory-value').focus();
+      });
+      const remove = document.createElement('button');
+      remove.textContent = '删除';
+      remove.addEventListener('click', async () => {
+        remove.disabled = true;
+        const result = await bridge.deleteMemory(entry.key);
+        if (result.ok) await refreshMemory();
+        else { remove.disabled = false; memoryStatus.textContent = result.error; }
+      });
+      row.append(edit, remove);
+      item.append(document.createTextNode(`${entry.key} · ${entry.value}`), row);
+      memoryList.append(item);
+    }
+  }
+  byId('account-memory').addEventListener('toggle', event => { if (event.currentTarget.open) void refreshMemory(); });
+  memoryForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    const button = event.submitter ?? memoryForm.querySelector('button');
+    button.disabled = true;
+    try {
+      const result = await bridge.saveMemory(byId('memory-key').value.trim(), byId('memory-value').value.trim());
+      if (result.ok) { memoryForm.reset(); await refreshMemory(); }
+      else memoryStatus.textContent = result.error;
+    } finally { button.disabled = false; }
+  });
+  byId('loadout-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const button = event.submitter ?? byId('loadout-form').querySelector('[type=submit]');
+    const note = byId('loadout-status');
+    const list = byId('loadout-results');
+    const lines = id => byId(id).value.split(/\r?\n/).map(row => row.trim()).filter(Boolean);
+    const budget = byId('loadout-budget').value;
+    const locked = lines('loadout-locked').map(line => line.split(/[=＝]/u));
+    if (locked.some(item => item.length !== 2 || !item.every(part => part.trim()))) {
+      note.textContent = '锁定项请写成「部位＝装备全名」，每行一项。';
+      return;
+    }
+    button.disabled = true;
+    note.textContent = '正在核对战备和价格…';
+    list.replaceChildren();
+    try {
+      const reply = await bridge.compareLoadout({
+        minimum: Number(byId('loadout-minimum').value),
+        cash_budget: budget === '' ? undefined : Number(budget),
+        owned: lines('loadout-owned'), locked: locked.map(([type, name]) => ({ type, name })),
+      });
+      if (!reply.ok) { note.textContent = reply.error; return; }
+      note.textContent = reply.result.note;
+      const number = new Intl.NumberFormat('zh-CN');
+      for (const quote of reply.result.quotes) {
+        const item = document.createElement('li');
+        const heading = document.createElement('strong');
+        heading.textContent = `${quote.strategy} · 战备 ${number.format(quote.ready_value)} · 需花 ${number.format(quote.cash_to_spend)}`;
+        item.append(heading);
+        const caption = document.createElement('p');
+        caption.className = 'secondary';
+        caption.textContent = [`全购 ${number.format(quote.market_cash)}`, `库存抵扣 ${number.format(quote.owned_savings)}`,
+          quote.stale ? '历史缓存' : '', quote.updated_at].filter(Boolean).join(' · ');
+        item.append(caption);
+        const parts = document.createElement('ul');
+        for (const entry of quote.items) {
+          const part = document.createElement('li');
+          part.textContent = `${entry.type} · ${entry.name} · ${entry.owned ? '已拥有' : number.format(entry.price)}`;
+          parts.append(part);
+        }
+        item.append(parts);
+        list.append(item);
+      }
+    } catch { note.textContent = '无法读取配装报价，请稍后重试。'; }
+    finally { button.disabled = false; }
+  });
   byId('hide-panel').addEventListener('click', () => { void bridge.close(); });
   byId('stop').addEventListener('click', () => { void bridge.cancel(); });
   byId('capture').addEventListener('click', async () => {

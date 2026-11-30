@@ -17,6 +17,7 @@ import (
 
 // RegisterTools 把三角洲数据帝文档（delta_api1~3.md）里的全部 23 个接口注册为 Agent 工具
 func RegisterTools(reg *ai.Registry, c *Client) {
+	reg.Register(newReadyCompareTool(c))
 	// ---------------- delta_api1.md：基础数据 / 交易行 / 卡战备 ----------------
 
 	// 1. 全物品基础信息库（高成本，强力劝退模型随意调用）
@@ -103,7 +104,7 @@ func RegisterTools(reg *ai.Registry, c *Client) {
 	// 5. 全物品列表 Pro
 	reg.Register(ai.NewFunctionTool(
 		"delta_item_list_pro",
-		"按分类分页查询交易行物品列表Pro（含现价、3/7/30日价、涨跌、推荐出售方式、占格等），支持名称模糊搜索与多维排序。"+
+		"按分类分页查询交易行行情Pro（含现价、3/7/30日价、涨跌和出售方式），支持名称模糊搜索与多维排序。只问图鉴属性时先用 search_knowledge。"+
 			"key1/key2 必须先调用 delta_item_filter_keys 获取合法分类索引。",
 		map[string]any{
 			"key1":   ai.StrProp("分类索引1（必填），通过 delta_item_filter_keys 获取，例如 钥匙"),
@@ -144,7 +145,7 @@ func RegisterTools(reg *ai.Registry, c *Client) {
 	// 7. 全物品列表/Top排行
 	reg.Register(ai.NewFunctionTool(
 		"delta_item_list",
-		"按类型分页查询全物品列表或Top排行榜（含实时价格/涨跌/假账），支持名称模糊搜索。"+
+		"按类型分页查询交易行物品和排行（实时价格、涨跌、假账），支持名称模糊搜索。只问静态图鉴属性时先用 search_knowledge。"+
 			"用户报物品名字问价、问某类物品排行时最常用。查钥匙卡可配合 mid 地图筛选。",
 		map[string]any{
 			"types": ai.EnumProp("物品类型（必填）", "zhanbei", "acc", "ammo", "gun", "collection", "consume", "helmet", "armor", "bag", "chest", "key"),
@@ -468,8 +469,26 @@ func RegisterTools(reg *ai.Registry, c *Client) {
 
 	// 21. 赛季任务 S12
 	reg.Register(ai.NewFunctionTool(
+		"delta_season_task",
+		"查询指定赛季任务。省略 season 时使用服务端配置的赛季。上游未提供对应赛季时如实说明。",
+		map[string]any{"season": ai.StrProp("例如 S12，明确指定赛季才填写")}, nil,
+		func(ctx context.Context, raw json.RawMessage) (any, error) {
+			args, err := decodeArgs[struct {
+				Season string `json:"season"`
+			}](raw)
+			if err != nil {
+				return nil, err
+			}
+			data, err := c.SeasonTask(ctx, args.Season)
+			if err != nil {
+				return nil, err
+			}
+			return compactResult(data, 30), nil
+		},
+	))
+	reg.Register(ai.NewFunctionTool(
 		"delta_season_task_s12",
-		"【单次消耗10点资源】查询当前赛季（S12）全部赛季任务数据。用户问赛季任务进度/攻略清单时使用。",
+		"查询固定 S12 的历史赛季任务。其他赛季或未指定时使用 delta_season_task。",
 		map[string]any{},
 		nil,
 		func(ctx context.Context, raw json.RawMessage) (any, error) {

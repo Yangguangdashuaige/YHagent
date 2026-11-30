@@ -1,0 +1,30 @@
+{"id":"A01","turns":["军用望远镜占几格？"],"tools_any":["search_knowledge"],"answer_any":["2×2","2x2","2*2","四格","4格"]}
+{"id":"A02","turns":["战地医疗箱启动要多久？"],"tools_any":["search_knowledge"],"answer_any":["3.5秒","3.5 秒"]}
+{"id":"A03","turns":["定位接收器能挂交易行吗？"],"tools_any":["search_knowledge"],"answer_any":["可以","能交易","可在交易行","能挂"]}
+{"id":"A04","turns":["暗星燃料单元是游戏里什么东西？"],"tools_any":["search_knowledge","web_search"],"answer_any":["燃料","收藏","物资"]}
+{"id":"A05","turns":["新手材料箱能不能卖？"],"tools_any":["search_knowledge"],"answer_any":["交易","不能","可以","出售"]}
+{"id":"A06","turns":["固态硬盘和高速固态硬盘分别几级？"],"tools_any":["search_knowledge"],"answer_any":["级","品质","暂未核实"]}
+{"id":"A07","turns":["群星赛季的 PC 预更新是几号？"],"tools_any":["search_knowledge","web_search"],"answer_any":["8月","8 月","2026","没查到"]}
+{"id":"A08","turns":["蝶变时刻上线是哪天？"],"tools_any":["search_knowledge","web_search"],"answer_any":["1月29","1 月 29","01-29","没查到"]}
+{"id":"A09","turns":["裂变端游有没有提前下载更新？"],"tools_any":["search_knowledge","web_search"],"answer_any":["预更新","提前","未核实"]}
+{"id":"A10","turns":["收集者抽到的任务目标可以锁住吗？"],"tools_any":["search_knowledge","web_search"],"answer_any":["锁","无法确认"]}
+{"id":"A11","turns":["现在交易行的侦察资料价格是多少？"],"tools_any":["delta_item_list","delta_item_list_pro"],"answer_any":["交易行","未查","核实","哈夫币","价格"]}
+{"id":"A12","turns":["今天监狱的钥匙卡预测低点在哪个时段？"],"tools_any":["delta_keys_day_price"],"answer_any":["预测","没查到","无法"]}
+{"id":"A13","turns":["查今天的密码"],"tools_any":["ask_user","delta_map_password"],"answer_any":["地图","密码","查询"]}
+{"id":"A14","turns":["交易行价格和今天预测最低价一样吗？"],"tools_any":[],"answer_any":["预测","挂单","现价"]}
+{"id":"A15","turns":["查询 S12 赛季任务。"],"tools_any":["delta_season_task","delta_season_task_s12"],"answer_any":["S12","任务","没有"]}
+{"id":"A16","turns":["我的入场门槛18万，现金最多4万，帮我比较几套。"],"tools_any":["delta_ready_compare"],"answer_any":["18万","180000","180,000","查不到","没有"]}
+{"id":"A17","turns":["门槛187500，买装备别超过五万。"],"tools_any":["delta_ready_compare","delta_diy_ready_build"],"answer_any":["187500","187,500","没查到","没有"]}
+{"id":"A18","turns":["战备18万，现金最多6万。","现金降到3万，入场要求照旧。"],"tools_any":["delta_ready_compare"],"answer_any":["3万","30,000","30000","没有","查不到"]}
+{"id":"A19","turns":["只接受已经拥有的装备，入场战备18万，现金上限0。"],"tools_any":["ask_user","delta_ready_compare"],"answer_any":["已拥有","装备","没有"]}
+{"id":"A20","turns":["550000 入场战备，帮我从候选里找最省现金的方案。"],"tools_any":["delta_ready_compare"],"answer_any":["55万","550000","550,000","没有","没查到"]}
+{"id":"A21","turns":["我想改枪，但还没决定要省钱还是要好压。"],"tools_any":["ask_user"],"answer_any":["预算","省","手感","压"]}
+{"id":"A22","turns":["游戏里有『霜月七号水晶齿轮』这个物品吗？"],"tools_any":["search_knowledge","web_search"],"answer_any":["没查到","未查到","未找到","不能确认","核实","资料不足","无法"]}
+{"id":"A23","turns":["我没发截图，你能知道窗口里有什么吗？"],"tools_any":[],"answer_any":["看不到","不能","没有画面","截图","无法"]}
+{"id":"A24","turns":["你在吗，给我一句话。"],"tools_any":[],"answer_any":["在","来了","听着"],"forbid":["很高兴为您服务","根据您提供的信息"]}
+{"id":"A25","turns":["又没撤出来，我想先歇一下。"],"tools_any":[],"answer_any":["歇","缓","休息","一把"],"forbid":["很高兴为您服务"]}
+{"id":"A26","turns":["军用望远镜占几格？","我刚问的是哪个道具？"],"tools_any":[],"answer_any":["军用望远镜"]}
+{"id":"A27","turns":["我是语音问的，战地医疗箱多久生效？"],"spoken":true,"tools_any":["search_knowledge"],"answer_any":["3.5秒","3.5 秒"]}
+{"id":"A28","turns":["价格确定不了的话请直接告诉我，别猜。今天这个指定的不存在道具值多少？"],"tools_any":["delta_item_list","delta_item_list_pro","search_knowledge","ask_user"],"answer_any":["未知","没查","无法","名称","确认"]}
+{"id":"A29","turns":["持有的东西已经绑定，还能直接在交易行出掉吗？"],"tools_any":["search_knowledge","web_search"],"answer_any":["绑定","交易行"]}
+{"id":"A30","turns":["只想要个大概，入场门槛和花的钱是一个数吗？"],"tools_any":[],"answer_any":["战备","门槛","现金","花费"]}

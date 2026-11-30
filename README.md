@@ -8,7 +8,6 @@
 <br />
 
 ![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)
-![Coopanion](https://img.shields.io/badge/Pal--AI--Lab-AGPL--3.0-8f2f2f)
 ![CGO](https://img.shields.io/badge/CGO-zero-success)
 ![Arch](https://img.shields.io/badge/Deploy-Linux%20amd64%20%7C%20Windows-555)
 ![Status](https://img.shields.io/badge/status-%E5%BC%80%E5%8F%91%E4%B8%AD-orange)
@@ -24,8 +23,8 @@
 |智能对话 | 多轮上下文 + Function Call 自主决策工具，SSE 流式逐字输出 |
 |实时数据 | 接入三角洲数据帝开放平台 **24 个工具**：物品价格、假账排行、卡战备、钥匙卡、倒子弹、制造/兑换利润、赛季任务、今日密码、市集物品等 |
 |智能改枪顾问 | 简称自动补全枪名（`K437` → `K437突击步枪`）、聚合最多 96 个社区方案、解析八维属性按「压枪 / 腰射 / 稳定 / 操控 / 射程 / 均衡 / 省钱 / 热度」排序，输出 Top5 可直接导入的改枪码 |
-|桌宠形态 | 基于 [Coopanion](https://github.com/Pal-AI-Lab/Coopanion)，支持屏幕底边走动、气泡回答、语音输入和装扮，经 OpenAI 兼容门面接入（阶段 35 起 Wails 客户端与网页聊天页退役） |
-|截图识别 | 截屏经 Coopanion 以多模态消息上传，先确认识别结果再给建议 |
+|桌宠形态 | 独立 Electron 客户端，支持任务栏巡逻与驻停、拖拽、换装、流式气泡、按键说话和本地语音识别 |
+|截图识别 | 客户端可先预览截图，也可在用户开启设置后按当前问题读取一帧屏幕，通过多模态消息发送 |
 |静态知识库 | 内置 Markdown 切片 + 向量检索 RAG 框架（1967 篇源文档随仓库分发、克隆即得），支持热更新知识库内容 |
 |工程化 | 全用户共享缓存（按上游更新频率分级 TTL + 5000 条 LRU 上限）、singleflight 防击穿、会话空闲自动清理、Bearer 令牌鉴权、零 CGO 单二进制部署 |
 
@@ -33,19 +32,19 @@
 
 ```text
 ┌──────────────────────────────┐
-│  Coopanion 桌宠客户端         │
+│  小小轩桌宠客户端             │
 │  (Electron · 沿屏幕底边走动)   │
 │  气泡 · 按键说话 · 本地ASR     │
 │  pet_* 客户端工具             │
 └──────────────┬───────────────┘
                │ HTTPS + Bearer Token
-               │ OpenAI Chat Completions 兼容协议
-               │ （/v1/chat/completions 门面）
+               │ 会话 ID + SSE（/v1/desktop/chat）
+               │ 客户端工具回执（/v1/desktop/tool-result）
                ▼
               ┌────────────────────────┐
               │   yhagent-server       │  纯 net/http，零 CGO
               │  Agent 多轮工具循环     │
-              │  24 工具 / 会话管理     │
+              │  工具调用 / 会话管理    │
               │  分级 TTL 缓存 + LRU   │
               │  静态知识库 RAG        │
               └─────┬────────────┬─────┘
@@ -57,16 +56,16 @@
           └──────────────┘ └────────────────────┘
 ```
 
-**单 Module 纯服务端**（阶段 35 起 Wails 客户端与网页聊天页退役，桌宠为唯一桌面形态）：
-
-- 桌面端是 [Coopanion](https://github.com/Pal-AI-Lab/Coopanion)（原版发行版 + 自定义端点配置，零客户端代码），经 OpenAI 兼容门面把 YHagent 当作"超级模型端点"
+- [`desktop-app/`](desktop-app/README.md) 负责桌宠窗口、动作、离线语音、截图授权和会话展示。原生协议只上传本轮输入与会话 ID，Go Agent 负责历史、检索、工具编排与流式回答。
 - `server/`（module `yhagent-server`）：全部智能能力、密钥、缓存、知识库都收敛在服务端，客户端不持有任何业务 API Key
 
 ## 目录结构
 
 ```text
 YHagent/
-├── server/                     # 云服务器（module yhagent-server）
+├── desktop-app/                # 独立 Electron 桌宠客户端
+├── deploy/                     # Go 服务端部署脚本
+└── server/                     # Go 服务端（module yhagent-server）
     ├── cmd/
     │   ├── server/             # HTTP/SSE 服务入口
     │   ├── indexer/            # 知识库离线建库工具
@@ -77,7 +76,7 @@ YHagent/
     │   │   ├── cache/          # TTL + LRU 内存缓存
     │   │   └── deltaapi/       # 三角洲 API 客户端 + 24 个工具 + 智能改枪顾问
     │   ├── knowledge/          # 文档切片 / 向量检索 / search_knowledge 工具
-    │   ├── openaicompat/       # OpenAI 兼容门面（Coopanion 桌宠通道）
+    │   ├── openaicompat/       # OpenAI 兼容门面与客户端工具中继
     │   └── server/             # HTTP 路由、鉴权、SSE、图片校验
     ├── data/
     │   ├── knowledge/          # 静态知识源（Markdown，下划线开头文件跳过，不入库）
@@ -92,13 +91,13 @@ YHagent/
 - Go ≥ 1.26
 - 火山方舟（豆包）API Key 与接入点 ID（需支持视觉输入的对话模型）
 - [三角洲数据帝开放平台](https://orzice.com/workApi) API Key
-- 桌面端安装**小小轩桌宠**（YHagent-Pet，基于 Coopanion 的预配置发行版）
+- 从源码运行桌宠需要 Windows 和 Node.js 22.12 或更高版本
 
 ### 1. 启动服务端
 
 ```bash
 cd server
-cp .env.example .env       # 填入真实密钥；桌宠通道设 OPENAICOMPAT_ENABLED=1
+cp .env.example .env       # 填入真实密钥，启用 SESSION_DB 可跨重启保留会话
 go run ./cmd/server
 ```
 
@@ -108,8 +107,7 @@ go run ./cmd/server
 
 ### 2. 安装小小轩桌宠
 
-Windows 客户端在 [desktop-pet](desktop-pet/README.md)。安装后在首页连接 YHagent，双击桌宠打字，或轻按一次左 Alt 后立即再次按住说话。
-安装包内置 FunASR 语音识别。游戏数据工具由服务端执行，气泡、动作与提问选项在客户端执行。
+Windows 客户端在 [desktop-app](desktop-app/README.md)。可从源码启动，也可用 `npm run dist:win` 生成带离线语音模型的安装包。打开会话后，在「设置」填写服务地址和访问令牌。游戏数据工具由服务端执行，气泡、动作和提问选项由客户端处理。
 
 ### 3. 构建静态知识库索引（可选但推荐）
 
@@ -173,35 +171,46 @@ go run ./cmd/indexer
 | `ARK_EMBEDDING_MODEL` | 否 | 知识库向量化模型，默认 `doubao-embedding-vision-251215` |
 | `DELTA_API_KEY` | 是 | 三角洲数据帝开放平台 Key |
 | `DELTA_API_BASE` | 否 | 默认 `https://orzice.com/workApi` |
+| `DELTA_SEASON` | 否 | 数值型赛季配置，例如 `S12`，用于默认赛季任务查询 |
 | `SERVER_ADDR` | 否 | 监听地址，默认 `:8080` |
 | `SERVER_TOKEN` | 是 | 客户端 / 网页版访问令牌，建议 `openssl rand -hex 32`，留空拒绝启动 |
 | `BILI_SESSDATA` | 否 | B 站 Cookie，仅 `cmd/bilisync` 同步视频时需要，AI 字幕必须登录态 |
 | `MCP_TOKEN` | 否 | MCP 服务器令牌，配置后主服务挂 `/mcp` 路由（见「MCP 服务器」一节） |
 | `MCP_EXCLUDE` | 否 | MCP 不暴露的工具名单（逗号分隔），默认 `web_search,plan_and_execute` |
-| `OPENAICOMPAT_ENABLED` | 否 | =1 启用 OpenAI 兼容门面（Coopanion 桌宠通道），默认关闭 |
+| `OPENAICOMPAT_ENABLED` | 否 | =1 启用面向旧客户端的 OpenAI 兼容门面，默认关闭 |
 | `OPENAICOMPAT_MODEL_NAME` | 否 | 门面对外模型名，默认 `yhagent-delta` |
 | `OPENAICOMPAT_MAX_TOOL_ROUNDS` | 否 | 门面循环单回合工具轮数上限，默认 8 |
 | `OPENAICOMPAT_PENDING_TTL_MIN` | 否 | 影子回合成活期（分钟，等待客户端工具回执），默认 10 |
 
-### 客户端（Coopanion）
+### 桌宠客户端
 
-客户端零配置文件——在 Coopanion 的「模型供应商」里添加自定义端点即可（API 地址 + `SERVER_TOKEN`），详见「快速开始 · 2」。
+可通过设置页连接服务，也可在启动前设置 `YHAGENT_BASE_URL` 和 `YHAGENT_TOKEN`。界面保存的令牌由系统凭据加密。
 
 ## 📡 HTTP / SSE 协议
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `POST` | `/v1/chat/completions` | **OpenAI 兼容门面**（`OPENAICOMPAT_ENABLED=1` 启用）：Coopanion/任意 OpenAI 客户端以此接入。请求携带全量 messages + 客户端工具 schema；响应为标准 chunk 流（文本/思考流/tool_calls/finish/usage） |
-| `GET` | `/v1/models` | 门面模型列表（单模型，Cortico 设置页下拉用） |
+| `GET` | `/v1/desktop/status` | 验证桌宠连接及令牌 |
+| `POST` | `/v1/desktop/session` | 签发桌宠会话 ID，账号会话绑定到账号 |
+| `POST` | `/v1/desktop/chat` | 原生桌宠回合，推送正文、来源、澄清、用量和客户端工具调用，支持 WAL 回放 |
+| `POST` | `/v1/desktop/tool-result` | 提交与会话、回合和调用 ID 匹配的一次性工具回执 |
+| `POST` | `/v1/desktop/loadout` | 比较满足战备门槛、现金上限、现有库存和锁定项的报价 |
+| `POST` | `/v1/desktop/feedback` | 使用已完成的回合记录保存反馈并关联 trace |
+| `GET` / `PUT` / `DELETE` | `/v1/account/memories` | 登录账号查看偏好，修改或删除时在路径后加 `/键名` |
+| `POST` | `/v1/chat/completions` | 旧版 OpenAI 兼容门面，请求携带 messages 与工具 schema |
+| `GET` | `/v1/models` | 兼容门面模型列表 |
 | `POST` | `/v1/chat` | 发起对话，SSE 流式返回；请求体 `{"session_id","message","images"}`。同会话忙时 SSE 推送 error；满员返回 503，超频返回 429 |
 | `POST` | `/v1/session/new` | 服务端签发会话 ID（`sess_` + 128bit 随机），返回 `{"session_id"}`；旧版 UUID v4 格式过渡期仍兼容 |
 | `POST` | `/v1/session/reset` | 清空指定会话上下文；问答进行中返回 409 |
 | `GET` | `/v1/auth/check` | 校验令牌有效性 |
 | `GET` | `/healthz` | 健康检查 |
+| `GET` | `/readyz` | 就绪检查，返回知识检索和回合回放的可用状态 |
 
 入口保护：`session_id` 必须为服务端签发格式或历史 UUID v4，非法 ID 在 SSE 建连前返回 `400 {"code":"invalid_session"}`（前端自动换发 ID 重试）；对话类接口按 IP 每分钟限流（默认 30 次），`/v1/chat` 全局并发闸门默认 128——满员不拒绝，新请求先到先得排队（可用 `CHAT_RPM_PER_IP` / `CHAT_MAX_CONCURRENT` / `CHAT_QUEUE_TIMEOUT` 调整）；门面路由同样叠加鉴权与按 IP 限流。
 
-SSE 事件：`event: chunk`（JSON 编码文本片段）、`event: queue`（并发满员时的排队位置，`{"waiting":N}`，0=已入场）、`event: done`、`event: error`，每 25 秒发送 `: ping` 心跳。
+SSE 每 25 秒发送 `: ping` 心跳。`chunk` 返回正文，`queue` 返回排队位置。断线后，客户端通过 `resume_turn` 和已接收的 `resume_after` 序号补读 WAL 中的已生成分片。
+
+Go、桌宠、跨端回归和发布冒烟的命令及实测结果见[评测说明](server/eval/README.md)。
 
 截图消息约束：`images` 为 data URL 数组，**最多 3 张、单张 ≤ 4MB、请求体 ≤ 12MB**，支持 JPEG / PNG / WebP / GIF；网页端会自动压缩到 1280px 的 JPEG。
 

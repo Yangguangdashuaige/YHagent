@@ -99,6 +99,161 @@ export async function checkYHagent({ url, token }, request = fetch) {
   return first.id;
 }
 
+export async function checkDesktopYHagent({ url, token }, request = fetch) {
+  const status = await request(`${normalizeEndpoint(url)}/desktop/status`, {
+    redirect: 'error', headers: authHeaders(token), signal: AbortSignal.timeout(8000),
+  });
+  if (status.status === 404 || status.status === 405) {
+    await status.body?.cancel();
+    return checkYHagent({ url, token }, request);
+  }
+  await requireOK(status);
+  const { model } = await status.json();
+  if (typeof model !== 'string' || !model) throw new Error('服务没有返回可用的模型。');
+  return model;
+}
+
+function authHeaders(token) {
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+async function requireOK(response) {
+  if (response.ok) return;
+  await response.body?.cancel();
+  if (response.status === 401) throw new Error('连接令牌无效，请检查设置。');
+  if (response.status === 403) throw new Error('当前凭据无权访问该会话。');
+  throw new Error(`YHagent 请求失败（HTTP ${response.status}）。`);
+}
+
+export async function desktopAction({ url, token }, path, body, request = fetch) {
+  const response = await request(`${normalizeEndpoint(url)}/desktop/${path}`, {
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(35000),
+    headers: { 'Content-Type': 'application/json', ...authHeaders(token) }, body: JSON.stringify(body),
+  });
+  if (response.status === 422) {
+    const data = await response.json();
+    throw new Error(String(data.error || '请求无效').slice(0, 300));
+  }
+  await requireOK(response);
+  return response.json();
+}
+
+export async function accountMemories({ url, token }, method = 'GET', key, value, request = fetch) {
+  const endpoint = `${normalizeEndpoint(url)}/account/memories` + (key ? `/${encodeURIComponent(key)}` : '');
+  const response = await request(endpoint, {
+    method, redirect: 'error', signal: AbortSignal.timeout(8000),
+    headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
+    body: method === 'PUT' ? JSON.stringify({ value }) : undefined,
+  });
+  if (response.status === 401 || response.status === 503) {
+    await response.body?.cancel();
+    throw new Error(response.status === 401 ? '请使用账号令牌连接。' : '服务端未启用账号记忆。');
+  }
+  await requireOK(response);
+  return method === 'GET' ? (await response.json()).memories : undefined;
+}
+
+export function connectDesktopYHagent(config, request = fetch) {
+  const { url, token, getSession, saveSession, allowScreen = () => false, allowMotion = () => false } = config;
+  const base = normalizeEndpoint(url);
+  const legacy = connectYHagent(config, request);
+  let legacyOnly = false;
+  const post = (path, payload, signal) => request(`${base}${path}`, {
+    method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
+    body: JSON.stringify(payload), signal,
+  });
+
+  return async input => {
+    if (legacyOnly) return legacy(input);
+    const { text, image, source, spoken, context, signal, onText, onTool, onMetadata } = input;
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(180000)]);
+    let session = getSession(source);
+    if (!session) {
+      const created = await post('/desktop/session', {}, deadline);
+      if (created.status === 404 || created.status === 405) {
+        await created.body?.cancel();
+        legacyOnly = true;
+        return legacy(input);
+      }
+      await requireOK(created);
+      session = (await created.json()).session_id;
+      if (!/^sess_[a-f0-9]{32}$/.test(session)) throw new Error('服务没有签发有效的会话。');
+      deadline.throwIfAborted();
+      session = await saveSession(session, source) ?? session;
+    }
+
+    let turnID;
+    let seen = 0;
+    let answer = '';
+    const receipts = new Set();
+    const consume = async (response, replay = false) => {
+      await requireOK(response);
+      if (!response.body || !response.headers.get('content-type')?.includes('text/event-stream')) {
+        await response.body?.cancel();
+        throw new Error('服务没有返回聊天事件流，请检查服务地址。');
+      }
+      for await (const { type, data } of readEvents(response.body)) {
+        const payload = JSON.parse(data);
+        if (type === 'done') return true;
+        if (type === 'error' || type === 'interrupted') {
+          const error = new Error(type === 'interrupted' ? '连接中断，已保留收到的回复。' : String(payload).slice(0, 300));
+          error.terminal = true;
+          throw error;
+        }
+        if (type === 'trace') {
+          turnID = payload.trace_id;
+          onMetadata?.({ traceId: turnID, sessionId: session });
+        } else if (type === 'chunk') {
+          seen++;
+          answer += payload;
+          onText(payload);
+        } else if (type === 'thought') {
+          seen++;
+        } else if (type === 'usage') {
+          onMetadata?.({ usage: { prompt: payload.prompt_tokens ?? 0, completion: payload.completion_tokens ?? 0, total: payload.total_tokens ?? 0 } });
+        } else if (type === 'tool' && payload.phase === 'start') {
+          onMetadata?.({ tool: payload.name });
+        } else if (type === 'clarify') {
+          await onTool({ id: `clarify-${turnID}`, name: 'pet_ask', arguments: JSON.stringify({
+            question: payload.text, options: payload.options?.map(option => option.label),
+          }) });
+        } else if (type === 'sources') {
+          onMetadata?.({ sources: payload });
+        } else if (type === 'client_tool' && !replay && payload.turn_id === turnID && !receipts.has(payload.id)) {
+          receipts.add(payload.id);
+          deadline.throwIfAborted();
+          const result = await onTool({ id: payload.id, name: payload.name, arguments: payload.arguments });
+          deadline.throwIfAborted();
+          const receipt = await post('/desktop/tool-result', {
+            session_id: session, turn_id: turnID, call_id: payload.id,
+            receipt: typeof result === 'string' ? result : '客户端已提供请求的截图。', image: result?.image,
+          }, deadline);
+          if (receipt.status !== 404) await requireOK(receipt);
+          await receipt.body?.cancel();
+        }
+      }
+      return false;
+    };
+    try {
+      const response = await post('/desktop/chat', {
+        session_id: session, message: text, images: image ? [image] : [],
+        desktop: {
+          source, spoken: Boolean(spoken), observation: Array.from(context ?? '').slice(0, 800).join(''),
+          allow_screen: source === 'user' && !image && allowScreen(), allow_motion: source === 'user' && allowMotion(),
+        },
+      }, deadline);
+      if (await consume(response)) return answer;
+    } catch (error) {
+      if (!turnID || deadline.aborted || error.terminal) throw error;
+    }
+    if (turnID && !deadline.aborted) {
+      const resumed = await post('/desktop/chat', { session_id: session, resume_turn: turnID, resume_after: seen }, deadline);
+      if (await consume(resumed, true)) return answer;
+    }
+    throw new Error('连接提前中断，已保留收到的回复。');
+  };
+}
+
 export function connectYHagent({ url, token, model = 'yhagent', allowScreen = () => false, allowMotion = () => false }, request = fetch) {
   const endpoint = normalizeEndpoint(url) + '/chat/completions';
   return async ({ text, image, source, spoken, history, context, signal, onText, onReset, onTool }) => {
@@ -202,20 +357,28 @@ async function readCompletion(response, onText) {
 }
 
 async function* readSSE(body) {
+  for await (const { data } of readEvents(body)) yield data;
+}
+
+async function* readEvents(body) {
   const decoder = new TextDecoder();
   let pending = '';
   let data = [];
+  let type = 'message';
   for await (const chunk of body) {
     pending += decoder.decode(chunk, { stream: true });
     let newline = pending.indexOf('\n');
     while (newline !== -1) {
       const line = pending.slice(0, newline).replace(/\r$/, '');
       pending = pending.slice(newline + 1);
-      if (!line && data.length) {
-        yield data.join('\n');
+      if (!line) {
+        if (data.length) yield { type, data: data.join('\n') };
         data = [];
+        type = 'message';
       } else if (line.startsWith('data:')) {
         data.push(line.slice(5).replace(/^ /, ''));
+      } else if (line.startsWith('event:')) {
+        type = line.slice(6).trim();
       }
       newline = pending.indexOf('\n');
     }

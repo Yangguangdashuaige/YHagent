@@ -113,9 +113,8 @@ systemctl enable "$NAME" >/dev/null 2>&1 || true
 
 log "重启服务 ${NAME}"
 systemctl restart "$NAME"
-sleep 2
-
-if systemctl is-active --quiet "$NAME"; then
+source "${SCRIPT_DIR}/healthcheck.sh"
+if yhagent_wait_http "$(yhagent_health_url "${APP_DIR}/.env")" && systemctl is-active --quiet "$NAME"; then
     log "服务运行正常"
     echo
     systemctl --no-pager --full status "$NAME" | head -n 12 || true

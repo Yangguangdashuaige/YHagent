@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,6 +38,8 @@ const (
 	rerankBreakerThreshold = 3
 	rerankBreakerCooldown  = 10 * time.Minute
 )
+
+var seasonNumber = regexp.MustCompile(`(?i)^S[1-9][0-9]?$`)
 
 // rerankBreaker 重排服务熔断器（进程级，包内单实例即可——重排服务全局唯一）
 type rerankBreaker struct {
@@ -84,20 +88,34 @@ func NewSearchTool(store Searcher, embedder Embedder, reranker ai.Reranker) *ai.
 			"必须先调用本工具核实，不要直接用现实世界常识回答游戏内名词；"+
 			"实时价格、市场行情、地图密码、库存等动态数据请使用 delta_* 工具。",
 		map[string]any{
-			"query": ai.StrProp("用户的问题或检索关键词，尽量保留原始语义，例如「M14怎么压枪」、「烽火地带带什么装备」"),
-			"top_k": ai.IntProp("可选，返回资料条数，默认5，最大8"),
+			"query":          ai.StrProp("用户的问题或检索关键词，尽量保留原始语义，例如「M14怎么压枪」、「烽火地带带什么装备」"),
+			"top_k":          ai.IntProp("可选，返回资料条数，默认5，最大8"),
+			"season":         ai.StrProp("明确问某一赛季时填写（例如 S12）"),
+			"mode":           ai.EnumProp("只在明确指定玩法时筛选", "烽火地带", "全面战场", "黑鹰坠落"),
+			"updated_since":  ai.StrProp("可选，只匹配此日期之后的资料（YYYY-MM-DD，含当天）"),
+			"required_terms": map[string]any{"type": "array", "maxItems": 8, "items": map[string]any{"type": "string"}, "description": "必须核实的道具、型号和专有名词，保留用户原话"},
 		},
 		[]string{"query"},
 		func(ctx context.Context, rawArgs json.RawMessage) (any, error) {
 			var args struct {
 				Query string `json:"query"`
 				TopK  int    `json:"top_k"`
+				evidenceFilter
 			}
 			if err := json.Unmarshal(rawArgs, &args); err != nil {
 				return nil, fmt.Errorf("参数格式错误: %w", err)
 			}
+			args.Query = strings.TrimSpace(args.Query)
 			if args.Query == "" {
 				return nil, fmt.Errorf("query 不能为空")
+			}
+			if args.Season != "" && !seasonNumber.MatchString(args.Season) {
+				return nil, fmt.Errorf("season 格式无效（例如 S12）")
+			}
+			if args.UpdatedSince != "" {
+				if _, err := time.Parse(time.DateOnly, args.UpdatedSince); err != nil {
+					return nil, fmt.Errorf("updated_since 需要 YYYY-MM-DD")
+				}
 			}
 			k := args.TopK
 			if k <= 0 {
@@ -107,16 +125,21 @@ func NewSearchTool(store Searcher, embedder Embedder, reranker ai.Reranker) *ai.
 				k = maxTopK
 			}
 
-			vecs, err := embedder.CreateEmbedding(ctx, []string{args.Query})
 			var queryVec Vec32
-			if err != nil || len(vecs) != 1 {
-				// 向量化失败降级纯 BM25 检索（关键词通道不依赖向量服务）：
-				// 混合检索架构天然提供了这条逃生通道，Embedding API 抖动时
-				// 检索可用性不受影响，只是丢失语义泛化能力
-				log.Printf("[knowledge] 查询向量化失败（%v），降级纯 BM25 检索", err)
-				queryVec = nil
-			} else {
-				queryVec = Vec32(vecs[0])
+			if embedder != nil {
+				vecs, err := embedder.CreateEmbedding(ctx, []string{args.Query})
+				if err == nil && len(vecs) == 1 {
+					queryVec = Vec32(vecs[0])
+				}
+				if store, ok := store.(interface{ VectorDimension() int }); ok && !validQueryVector(queryVec, store.VectorDimension()) {
+					queryVec = nil
+				}
+				if queryVec == nil {
+					// 向量化失败降级纯 BM25 检索（关键词通道不依赖向量服务）：
+					// 混合检索架构天然提供了这条逃生通道，Embedding API 抖动时
+					// 检索可用性不受影响，只是丢失语义泛化能力
+					log.Printf("[knowledge] 查询向量无效，降级纯 BM25 检索（%v）", err)
+				}
 			}
 
 			// 向量 + BM25 双通道 RRF 混合检索（数字类查询 BM25 等权，
@@ -128,8 +151,35 @@ func NewSearchTool(store Searcher, embedder Embedder, reranker ai.Reranker) *ai.
 			if rerankOn {
 				depth = rerankDepth
 			}
+			terms := requiredTerms(args.Query, args.RequiredTerms)
+			if len(terms) > 0 || args.Season != "" || args.Mode != "" || args.UpdatedSince != "" {
+				depth = hybridDepth
+			}
 			hits := store.SearchHybrid(queryVec, args.Query, depth)
+			filtered := hits[:0]
+			for _, hit := range hits {
+				if !args.matches(chunkEvidence(hit.Chunk)) {
+					continue
+				}
+				if len(terms) > 0 {
+					matched := false
+					for _, term := range terms {
+						if coversTerm(hit.Chunk.Title+" "+hit.Chunk.Source+" "+hit.Chunk.Content, term) {
+							matched = true
+							break
+						}
+					}
+					if !matched {
+						continue
+					}
+				}
+				filtered = append(filtered, hit)
+			}
+			hits = filtered
 			if rerankOn && len(hits) > 0 {
+				if len(hits) > rerankDepth {
+					hits = hits[:rerankDepth]
+				}
 				docs := make([]ai.RerankDoc, len(hits))
 				for i, h := range hits {
 					docs[i] = ai.RerankDoc{Title: h.Chunk.Title, Content: h.Chunk.Content}
@@ -154,13 +204,30 @@ func NewSearchTool(store Searcher, embedder Embedder, reranker ai.Reranker) *ai.
 					}
 					hits = reordered
 				}
-				if len(hits) > k {
-					hits = hits[:k]
+			}
+			if len(hits) > k {
+				hits = hits[:k]
+			}
+			missing := make([]string, 0)
+			for _, term := range terms {
+				found := false
+				for _, hit := range hits {
+					if coversTerm(hit.Chunk.Title+" "+hit.Chunk.Source+" "+hit.Chunk.Content, term) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					missing = append(missing, term)
 				}
 			}
 			results := make([]map[string]any, 0, len(hits))
 			for i, h := range hits {
 				content := truncate(h.Chunk.Content, maxResultRunes)
+				citation := chunkEvidence(h.Chunk)
+				if i < 4 {
+					ai.EmitEvidence(ctx, citation)
+				}
 				// 分数量纲随检索/重排路径不同（余弦 / RRF 名次 / 重排分），统一换算成
 				// 相对第一名的归一化相关度；重排垫底负分或全零分时钳到 [0,1] 防异常显示
 				rel := float32(0)
@@ -171,23 +238,31 @@ func NewSearchTool(store Searcher, embedder Embedder, reranker ai.Reranker) *ai.
 					}
 				}
 				results = append(results, map[string]any{
-					"序号":  i + 1,
-					"标题":  h.Chunk.Title,
-					"出处":  h.Chunk.Source,
-					"相关度": roundScore(rel),
-					"内容":  content,
+					"序号":    i + 1,
+					"标题":    h.Chunk.Title,
+					"出处":    h.Chunk.Source,
+					"相关度":   roundScore(rel),
+					"内容":    content,
+					"来源元数据": citation,
 				})
 			}
 
 			if len(results) == 0 {
 				return map[string]any{
-					"query": args.Query,
+					"query":           args.Query,
+					"evidence_status": "insufficient",
+					"missing_terms":   missing,
 					"提示": "本地知识库没有检索到相关资料。若问题涉及近期活动、新版本内容或道具/收藏品获取，" +
 						"请调用 web_search 联网核实；否则如实说明资料不足，不要用现实世界常识替游戏内容下结论。",
 				}, nil
 			}
+			if len(missing) != 0 {
+				return map[string]any{"query": args.Query, "evidence_status": "insufficient", "missing_terms": missing, "资料": results,
+					"提示": "资料只覆盖了部分实体。请联网核实缺失项；仍缺乏证据时明确说哪些内容未知。"}, nil
+			}
 			return map[string]any{
-				"query": args.Query,
+				"query":           args.Query,
+				"evidence_status": "candidate",
 				"提示": "以下是知识库中与问题最相关的资料，请优先依据这些资料回答中文提问；" +
 					"若资料之间矛盾或与问题无关，请说明知识库资料不足，不要编造；" +
 					"资料同时命中同一主题的不同时期版本时，以「出处」文件名中日期最新的为准并在回答中注明；" +

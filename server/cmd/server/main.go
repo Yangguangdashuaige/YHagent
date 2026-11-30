@@ -112,14 +112,14 @@ func main() {
 	}
 
 	// 3.2c OpenAI 兼容门面（可选，桌宠客户端通道）：OPENAICOMPAT_ENABLED=1 启用。
-	// Coopanion（Cortico）以自定义模型端点形态接入：POST /v1/chat/completions
+	// 独立桌宠以自定义模型端点接入 POST /v1/chat/completions。
 	// + GET /v1/models，Bearer 令牌复用 SERVER_TOKEN/账号令牌。其携带的 pet_*
 	// 等客户端工具经门面中继回客户端执行，YHagent 工具就地执行。
 	var openaiCompatHandler *openaicompat.Handler
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("OPENAICOMPAT_ENABLED")), "1") ||
 		strings.EqualFold(strings.TrimSpace(os.Getenv("OPENAICOMPAT_ENABLED")), "true") {
 		ocCfg := openaicompat.Config{
-			ModelName:        strings.TrimSpace(os.Getenv("OPENAICOMPAT_MODEL_NAME")),
+			ModelName: strings.TrimSpace(os.Getenv("OPENAICOMPAT_MODEL_NAME")),
 			PassthroughSystem: strings.EqualFold(strings.TrimSpace(os.Getenv("OPENAICOMPAT_PASSTHROUGH_SYSTEM")), "1") ||
 				strings.EqualFold(strings.TrimSpace(os.Getenv("OPENAICOMPAT_PASSTHROUGH_SYSTEM")), "true"),
 		}
@@ -141,7 +141,7 @@ func main() {
 
 	// 3.3 联网知识采纳入库服务：候选摘要经 AI 整理成 md 后写入补充索引
 	var ingester server.Ingester
-	if tools.ExtraStore != nil {
+	if tools.KBWritable {
 		ingester = ingestAdapter{s: ingest.New(tools.ExtraStore, aiClient, aiClient)}
 	}
 

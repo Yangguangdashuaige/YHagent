@@ -57,10 +57,11 @@ func emitEmbedProgress(ctx context.Context, done, total int) {
 
 // ExtraStore 主索引 + 运行时补充索引
 type ExtraStore struct {
-	mu    sync.RWMutex
-	base  *Store // 编译期嵌入的主索引（只读）
-	extra *Store // 运行时补充索引（可写）
-	dir   string // 补充库目录（extra.gob 与 docs/ 所在）
+	mu                  sync.RWMutex
+	base                *Store // 编译期嵌入的主索引（只读）
+	extra               *Store // 运行时补充索引（可写）
+	dir                 string // 补充库目录（extra.gob 与 docs/ 所在）
+	disableExtraVectors bool
 }
 
 // LoadExtraStore 加载补充库。目录不存在会自动创建；索引文件缺失时以空库启动；
@@ -93,9 +94,9 @@ func LoadExtraStore(base *Store, dir string) (*ExtraStore, error) {
 		log.Printf("[knowledge] 补充索引损坏，已备份到 %s 并以空库启动: %v", backup, err)
 		return e, nil
 	}
-	if base.Dimension != 0 && st.Dimension != 0 && st.Dimension != base.Dimension {
-		return nil, fmt.Errorf("补充索引维度(%d)与主索引(%d)不一致，疑似更换过向量化模型，请清理 %s 后重启",
-			st.Dimension, base.Dimension, dir)
+	if st.Len() > 0 && (st.Dimension != base.Dimension || st.Model != base.Model || st.EmbedVer != base.EmbedVer) {
+		e.disableExtraVectors = true
+		log.Printf("[knowledge] 补充索引模型、维度或格式与主索引不一致，补充库只启用关键词检索")
 	}
 	e.extra = st
 	log.Printf("[knowledge] 补充知识库已加载：%d 个切片", st.Len())
@@ -105,10 +106,13 @@ func LoadExtraStore(base *Store, dir string) (*ExtraStore, error) {
 // Search 合并检索主索引与补充索引，返回全局 TopK（两侧各自已按分数降序）
 func (e *ExtraStore) Search(query Vec32, k int) []Hit {
 	e.mu.RLock()
-	base, extra := e.base, e.extra
+	base, extra, useExtra := e.base, e.extra, !e.disableExtraVectors
 	e.mu.RUnlock()
 
 	a := base.Search(query, k)
+	if !useExtra {
+		return a
+	}
 	b := extra.Search(query, k)
 	if len(b) == 0 {
 		return a
@@ -179,6 +183,14 @@ func (e *ExtraStore) ExtraLen() int {
 	return e.extra.Len()
 }
 
+func (e *ExtraStore) VectorDimension() int { return e.base.Dimension }
+
+func (e *ExtraStore) CanIngest() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.base.Dimension > 0 && !e.disableExtraVectors
+}
+
 // AddDocument 采纳一篇 Markdown 文档入库：切片 → 批量向量化 → 重建补充索引 → 落盘。
 // 同名 source 重新采纳时整体替换（先删旧片再追加新片）。返回新增切片数。
 func (e *ExtraStore) AddDocument(ctx context.Context, source, markdown string, embedder Embedder) (int, error) {
@@ -190,6 +202,9 @@ func (e *ExtraStore) AddDocument(ctx context.Context, source, markdown string, e
 	}
 	if embedder == nil {
 		return 0, errors.New("向量化能力未注入")
+	}
+	if !e.CanIngest() {
+		return 0, errors.New("知识索引需要使用当前向量模型重建后再入库")
 	}
 
 	// 1. 切片（ID 先占位，重建时统一编号）
@@ -243,6 +258,14 @@ func (e *ExtraStore) AddDocument(ctx context.Context, source, markdown string, e
 	// 3. 加锁：剔除同名旧文档 → 合并 → 重建补充索引
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.disableExtraVectors {
+		return 0, errors.New("补充索引需要使用当前向量模型重建后再入库")
+	}
+	for _, v := range vectors {
+		if !validQueryVector(v, e.base.Dimension) {
+			return 0, errors.New("入库向量与现有知识索引不兼容")
+		}
+	}
 
 	keptChunks := make([]Chunk, 0, e.extra.Len()+len(chunks))
 	keptVecs := make([]Vec32, 0, cap(keptChunks))
@@ -269,6 +292,7 @@ func (e *ExtraStore) AddDocument(ctx context.Context, source, markdown string, e
 	if err != nil {
 		return 0, err
 	}
+	store.EmbedVer = e.base.EmbedVer
 
 	// 4. 持久化：先写临时文件再 rename（同文件系统内原子替换），并保存 md 原文
 	if err := e.persistLocked(store, source, markdown); err != nil {

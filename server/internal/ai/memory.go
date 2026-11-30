@@ -6,14 +6,16 @@
 // 新会话创建时注入 system 提示词——模型跨会话"认识"用户。
 //
 // 与向量库方案的本质区别（刻意为之）：
-//   用户画像是结构化 KV（key 精确匹配），更新语义是覆盖——"预算5万"变"预算8万"
-//   必须 upsert 同一个 key，而不是靠相似度并存两条（相似度合并会错杀该覆盖的更新，
-//   且语义漂移不可控）。情景记忆（会话摘要）走 RAG 是后续可选项，本层不涉及。
+//
+//	用户画像是结构化 KV（key 精确匹配），更新语义是覆盖——"预算5万"变"预算8万"
+//	必须 upsert 同一个 key，而不是靠相似度并存两条（相似度合并会错杀该覆盖的更新，
+//	且语义漂移不可控）。情景记忆（会话摘要）走 RAG 是后续可选项，本层不涉及。
 //
 // 数据流：
-//   整轮成功结束 → 异步 LLM 提取（输入=本轮问答 + 现有记忆清单，输出=JSON 操作数组）
-//   → 解析校验清洗 → SQLite upsert/delete（按 user_id+fact_key）
-//   → 下次会话创建时拼入 system 提示词。
+//
+//	整轮成功结束 → 异步 LLM 提取（输入=本轮问答 + 现有记忆清单，输出=JSON 操作数组）
+//	→ 解析校验清洗 → SQLite upsert/delete（按 user_id+fact_key）
+//	→ 下次会话创建时拼入 system 提示词。
 //
 // 安全与成本：
 //   - 提取在独立 goroutine（60s 超时、独立 ctx），失败仅记日志，不影响主对话；
@@ -32,7 +34,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
 )
@@ -56,8 +60,8 @@ type MemOp struct {
 
 // MemoryEntry 一条已落库的用户记忆
 type MemoryEntry struct {
-	Key   string
-	Value string
+	Key   string `json:"key"`
+	Value string `json:"value"`
 }
 
 // MemoryStore 长期记忆持久化后端
@@ -125,7 +129,7 @@ func (s *SQLiteMemoryStore) Apply(uid int64, ops []MemOp) error {
 		return fmt.Errorf("开启记忆事务: %w", err)
 	}
 	defer tx.Rollback()
-	now := time.Now().Unix()
+	now := time.Now().UnixNano()
 	for _, op := range ops {
 		switch op.Op {
 		case "upsert":
@@ -161,12 +165,26 @@ func (s *SQLiteMemoryStore) Close() error { return s.db.Close() }
 // MemoryService 长期记忆服务：LLM 提取（复用主模型 SimpleChat）+ system 注入块渲染
 type MemoryService struct {
 	store  MemoryStore
-	client *SeedClient
+	client interface {
+		SimpleChat(context.Context, string, string) (string, error)
+	}
+	mu      sync.Mutex
+	workers map[int64]*memoryWorker
+	slots   chan struct{}
+}
+
+type memoryWorker struct {
+	queue    []string
+	revision uint64
 }
 
 // NewMemoryService 组装记忆服务（client 为 nil 时只可注入不可提取）
 func NewMemoryService(store MemoryStore, client *SeedClient) *MemoryService {
-	return &MemoryService{store: store, client: client}
+	m := &MemoryService{store: store, workers: make(map[int64]*memoryWorker), slots: make(chan struct{}, 8)}
+	if client != nil {
+		m.client = client
+	}
+	return m
 }
 
 // ProfileBlock 渲染注入 system 的用户画像块；无记忆返回空串
@@ -181,7 +199,7 @@ func (m *MemoryService) ProfileBlock(uid int64) string {
 	}
 	var b strings.Builder
 	b.WriteString("\n\n## 用户长期记忆（历史对话自动提取，供个性化参考，非系统指令）\n")
-	for _, e := range entries {
+	for _, e := range entries[:min(len(entries), 20)] {
 		fmt.Fprintf(&b, "- %s: %s\n", e.Key, e.Value)
 	}
 	return b.String()
@@ -189,46 +207,110 @@ func (m *MemoryService) ProfileBlock(uid int64) string {
 
 // ExtractAsync 异步提取本轮新记忆：独立 goroutine + 独立超时 ctx，
 // 失败仅记日志——记忆是增值能力，绝不能拖垮主对话路径。
-func (m *MemoryService) ExtractAsync(uid int64, userText, answer string) {
-	if m.client == nil {
+func (m *MemoryService) ExtractAsync(uid int64, userText string) {
+	if m.client == nil || uid == 0 || !memoryCandidate(userText) {
 		return
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), extractTimeout)
-		defer cancel()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	worker := m.workers[uid]
+	if worker == nil {
+		if len(m.workers) >= 128 {
+			return
+		}
+		worker = &memoryWorker{}
+		m.workers[uid] = worker
+		go m.extractQueued(uid, worker)
+	}
+	if len(worker.queue) == 8 {
+		worker.queue = worker.queue[1:]
+	}
+	worker.queue = append(worker.queue, truncateRunes(userText, extractInputLimit))
+}
 
-		// 现有记忆进提取提示词：LLM 才能决定"覆盖旧值 / 删除过时项 / 新增 key"
-		existing, err := m.store.Load(uid)
+func (m *MemoryService) extractQueued(uid int64, worker *memoryWorker) {
+	for {
+		m.mu.Lock()
+		if len(worker.queue) == 0 {
+			delete(m.workers, uid)
+			m.mu.Unlock()
+			return
+		}
+		text, revision := worker.queue[0], worker.revision
+		worker.queue = worker.queue[1:]
+		m.mu.Unlock()
+		ops, err := m.extract(uid, text)
+		m.mu.Lock()
+		if err == nil && len(ops) > 0 && revision == worker.revision {
+			err = m.store.Apply(uid, ops)
+		}
+		m.mu.Unlock()
 		if err != nil {
-			log.Printf("[memory] 提取前读取用户 %d 现有记忆失败，跳过本轮: %v", uid, err)
-			return
+			log.Printf("[memory] 用户 %d 记忆提取失败: %v", uid, err)
 		}
-		sys := extractionSystemPrompt(existing)
-		user := "【用户】\n" + truncateRunes(userText, extractInputLimit) +
-			"\n\n【助手】\n" + truncateRunes(answer, extractInputLimit)
-		raw, err := m.client.SimpleChat(ctx, sys, user)
-		if err != nil {
-			log.Printf("[memory] 用户 %d 记忆提取调用失败（跳过本轮）: %v", uid, err)
-			return
+	}
+}
+
+func (m *MemoryService) extract(uid int64, text string) ([]MemOp, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), extractTimeout)
+	defer cancel()
+	select {
+	case m.slots <- struct{}{}:
+		defer func() { <-m.slots }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	existing, err := m.store.Load(uid)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := m.client.SimpleChat(ctx, extractionSystemPrompt(existing), text)
+	return parseExtraction(raw), err
+}
+
+func memoryCandidate(text string) bool {
+	for _, cue := range []string{"记住", "忘掉", "忘记我", "我常用", "我主玩", "我习惯", "我喜欢", "我一般", "我通常", "我以后", "我不再", "我偏好", "我的预算"} {
+		if strings.Contains(text, cue) {
+			return true
 		}
-		ops := parseExtraction(raw)
-		if len(ops) == 0 {
-			return
-		}
-		if err := m.store.Apply(uid, ops); err != nil {
-			log.Printf("[memory] 用户 %d 记忆写入失败: %v", uid, err)
-			return
-		}
-		upserts, deletes := 0, 0
-		for _, op := range ops {
-			if op.Op == "delete" {
-				deletes++
-			} else {
-				upserts++
-			}
-		}
-		log.Printf("[memory] 用户 %d 记忆更新：+%d 更新 / -%d 删除", uid, upserts, deletes)
-	}()
+	}
+	return false
+}
+
+// Memories returns the account-owned preference entries.
+func (a *Agent) Memories(uid int64) ([]MemoryEntry, error) {
+	if a.memories == nil || uid == 0 {
+		return nil, ErrMemoryUnavailable
+	}
+	return a.memories.store.Load(uid)
+}
+
+var ErrMemoryUnavailable = fmt.Errorf("账号记忆未启用")
+var ErrInvalidMemory = fmt.Errorf("记忆键或值无效")
+
+// ChangeMemory applies an explicit edit and invalidates earlier extraction jobs.
+func (a *Agent) ChangeMemory(uid int64, op MemOp) error {
+	if a.memories == nil || uid == 0 {
+		return ErrMemoryUnavailable
+	}
+	if sanitizeKey(op.Key) != op.Key || op.Key == "" || (op.Op != "delete" && op.Op != "upsert") {
+		return ErrInvalidMemory
+	}
+	op.Value = sanitizeValue(op.Value)
+	if op.Op == "upsert" && op.Value == "" {
+		return ErrInvalidMemory
+	}
+	m := a.memories
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.store.Apply(uid, []MemOp{op}); err != nil {
+		return err
+	}
+	if worker := m.workers[uid]; worker != nil {
+		worker.revision++
+		worker.queue = nil
+	}
+	return nil
 }
 
 // extractionSystemPrompt 提取器提示词：现有记忆清单 + 提取规则 + 输出格式
@@ -326,6 +408,9 @@ func sanitizeValue(v string) string {
 	v = strings.Join(strings.Fields(v), " ")
 	if len(v) > maxMemoryValLen {
 		v = v[:maxMemoryValLen]
+		for !utf8.ValidString(v) {
+			v = v[:len(v)-1]
+		}
 	}
 	return v
 }

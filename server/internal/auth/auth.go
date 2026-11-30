@@ -39,20 +39,20 @@ import (
 
 // 预定义错误：HTTP 层据此映射状态码与提示，不透传内部细节
 var (
-	ErrRegisterClosed  = errors.New("注册通道已关闭")
-	ErrUserExists      = errors.New("用户名已被注册")
-	ErrBadUsername     = errors.New("用户名不合法")
-	ErrWeakPassword    = errors.New("密码强度不足")
-	ErrBadCredentials  = errors.New("用户名或密码错误")
-	ErrLocked          = errors.New("失败次数过多，账号已临时锁定")
-	ErrAdminKeyNotSet  = errors.New("管理员密钥未配置（服务器 .env 设置 AUTH_ADMIN_KEY）")
-	ErrBadAdminKey     = errors.New("管理员密钥错误")
+	ErrRegisterClosed = errors.New("注册通道已关闭")
+	ErrUserExists     = errors.New("用户名已被注册")
+	ErrBadUsername    = errors.New("用户名不合法")
+	ErrWeakPassword   = errors.New("密码强度不足")
+	ErrBadCredentials = errors.New("用户名或密码错误")
+	ErrLocked         = errors.New("失败次数过多，账号已临时锁定")
+	ErrAdminKeyNotSet = errors.New("管理员密钥未配置（服务器 .env 设置 AUTH_ADMIN_KEY）")
+	ErrBadAdminKey    = errors.New("管理员密钥错误")
 )
 
 const (
-	bcryptCost    = 10
-	lockThreshold = 5              // 连续失败 N 次锁定
-	lockDuration  = 15 * time.Minute
+	bcryptCost      = 10
+	lockThreshold   = 5 // 连续失败 N 次锁定
+	lockDuration    = 15 * time.Minute
 	defaultTokenTTL = 30 * 24 * time.Hour
 )
 
@@ -429,12 +429,18 @@ func (s *Service) BindSession(sessionID string, userID int64) error {
 
 // SessionOwner 查询会话归属。ok=false 表示无归属（主令牌客户端的历史/匿名会话）
 func (s *Service) SessionOwner(sessionID string) (int64, bool) {
+	uid, err := s.LookupSessionOwner(sessionID)
+	return uid, err == nil && uid != 0
+}
+
+// LookupSessionOwner distinguishes an anonymous session from a database failure.
+func (s *Service) LookupSessionOwner(sessionID string) (int64, error) {
 	var uid int64
 	err := s.db.QueryRow(`SELECT user_id FROM user_sessions WHERE session_id = ?`, sessionID).Scan(&uid)
-	if err != nil {
-		return 0, false
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
 	}
-	return uid, true
+	return uid, err
 }
 
 // UnbindSession 解除会话归属（删除会话时调用，顺带清掉死绑定行；幂等）

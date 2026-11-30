@@ -17,7 +17,8 @@
 //   - eval/dataset.coarse.jsonl 文件级（对照口径）：expected 填来源文件名，
 //     TopK 任意切片来自该文件即算对，反映来源文档召回。
 //   - title_exact 用于顶层摘要片（其 Title 只有文档名，与所有小节面包屑同前缀）。
-//   - Hit@K：期望目标是否出现在 TopK；MRR@8：首个正确结果排名的倒数；
+//   - require_all=true 时按最后一个必需目标首次出现的排名计分；默认任一目标命中即可。
+//   - Hit@K：命中排名是否在 TopK；MRR@8：命中排名在前 8 时取倒数，否则为 0。
 //   - 结果按总体 / category(物品·公告·机制) / difficulty / qtype 分组；
 //   - 报告 JSON 落 eval/reports/，带每条 query 的 TopK 与排名，供 badcase 分析；
 //   - query 向量按模型名缓存到 .cache/，迭代检索策略时不重复花 embedding 费用。
@@ -48,13 +49,14 @@ type Case struct {
 	ID       string `json:"id"`
 	Query    string `json:"query"`
 	Category string `json:"category"` // item / announce / mechanism
-	QType    string `json:"qtype"`    // exact / semantic / alias / temporal
+	QType    string `json:"qtype"`    // 按问法分组，例如 lookup / compare / multi_hop
 	// Difficulty easy / medium / hard
 	Difficulty string `json:"difficulty"`
-	// Expected 文件级标注（旧口径）：期望来源文件名，OR
+	// Expected 文件级标注：期望来源文件名。
 	Expected []string `json:"expected,omitempty"`
 	// ExpectedChunks 切片级标注（新口径）：非空时优先于 Expected
 	ExpectedChunks []ExpectedChunk `json:"expected_chunks,omitempty"`
+	RequireAll     bool            `json:"require_all,omitempty"`
 	// Gold 标准答案要点，预留给端到端答案评测层，本层检索评测不使用
 	Gold string `json:"gold,omitempty"`
 	Note string `json:"note,omitempty"`
@@ -68,6 +70,7 @@ type ExpectedChunk struct {
 	Source        string `json:"source"`
 	TitleContains string `json:"title_contains,omitempty"`
 	TitleExact    string `json:"title_exact,omitempty"`
+	BodyContains  string `json:"body_contains,omitempty"` // 同标题切成多片时，用正文片段进一步定位
 }
 
 // granularity 返回该 case 的判定口径
@@ -92,11 +95,13 @@ type caseResult struct {
 	QType          string          `json:"qtype"`
 	Difficulty     string          `json:"difficulty"`
 	Granularity    string          `json:"granularity"`         // file / chunk
-	Rank           int             `json:"rank"`                // 首个期望目标的排名(1-based)，0 表示未命中
+	Rank           int             `json:"rank"`                // 首次满足命中条件的排名，0 表示未命中
 	HitTitle       string          `json:"hit_title,omitempty"` // 命中切片的面包屑标题（切片级口径）
 	TopK           []topEntry      `json:"top_k"`
 	Expected       []string        `json:"expected,omitempty"`
 	ExpectedChunks []ExpectedChunk `json:"expected_chunks,omitempty"`
+	RequireAll     bool            `json:"require_all,omitempty"`
+	TargetRecall8  float64         `json:"target_recall@8"`
 }
 
 type topEntry struct {
@@ -107,43 +112,56 @@ type topEntry struct {
 
 // metrics 一组样本的聚合指标
 type metrics struct {
-	N      int     `json:"n"`
-	HitAt1 float64 `json:"hit@1"`
-	HitAt3 float64 `json:"hit@3"`
-	HitAt5 float64 `json:"hit@5"`
-	HitAt8 float64 `json:"hit@8"`
-	MRR8   float64 `json:"mrr@8"`
+	N             int     `json:"n"`
+	HitAt1        float64 `json:"hit@1"`
+	HitAt3        float64 `json:"hit@3"`
+	HitAt5        float64 `json:"hit@5"`
+	HitAt8        float64 `json:"hit@8"`
+	MRR8          float64 `json:"mrr@8"`
+	TargetRecall8 float64 `json:"target_recall@8"`
 }
 
 // report 落盘报告
 type report struct {
-	Tag          string             `json:"tag"`
-	Mode         string             `json:"mode"`         // vector / bm25 / hybrid
-	Rerank       string             `json:"rerank"`       // none / llm:xxx / viking:xxx
-	RerankDepth  int                `json:"rerank_depth"` // 进入重排的候选深度（0=未重排）
-	RerankFails  int                `json:"rerank_fails"` // 重排调用失败（保留原序）的条数
-	Time         string             `json:"time"`
-	Model        string             `json:"model"`
-	Dimension    int                `json:"dimension"`
-	ChunkCount   int                `json:"chunk_count"`
-	K            int                `json:"k"`
-	Overall      map[string]metrics `json:"overall"` // key: all / file / chunk，一眼对比两种口径
-	ByCategory   map[string]metrics `json:"by_category"`
-	ByDifficulty map[string]metrics `json:"by_difficulty"`
-	ByQType      map[string]metrics `json:"by_qtype"`
-	Cases        []caseResult       `json:"cases"`
+	Tag           string             `json:"tag"`
+	Mode          string             `json:"mode"`         // vector / bm25 / hybrid
+	Rerank        string             `json:"rerank"`       // none / llm:xxx / viking:xxx
+	RerankDepth   int                `json:"rerank_depth"` // 进入重排的候选深度（0=未重排）
+	RerankFails   int                `json:"rerank_fails"` // 重排调用失败（保留原序）的条数
+	EvaluatedFrom int                `json:"evaluated_from"`
+	P50MS         float64            `json:"p50_ms"`
+	P95MS         float64            `json:"p95_ms"`
+	Time          string             `json:"time"`
+	Model         string             `json:"model"`
+	Dimension     int                `json:"dimension"`
+	ChunkCount    int                `json:"chunk_count"`
+	K             int                `json:"k"`
+	Overall       map[string]metrics `json:"overall"` // key: all / file / chunk，一眼对比两种口径
+	ByCategory    map[string]metrics `json:"by_category"`
+	ByDifficulty  map[string]metrics `json:"by_difficulty"`
+	ByQType       map[string]metrics `json:"by_qtype"`
+	Cases         []caseResult       `json:"cases"`
 }
 
 func main() {
 	dataset := flag.String("dataset", "eval/dataset.fine.jsonl", "标注测试集 JSONL（fine=切片级，coarse=文件级）")
-	indexPath := flag.String("index", "internal/knowledge/embedded/index.gob", "向量索引 gob")
+	indexPath := flag.String("index", "data/index.gob", "向量索引 gob")
 	k := flag.Int("k", 8, "评测 TopK（Hit@1/3/5/8 固定计算，此值影响报告中 TopK 明细条数）")
 	tag := flag.String("tag", "baseline", "报告标签：baseline / hybrid / rerank …")
 	cachePath := flag.String("qcache", ".cache/eval_queries.gob", "query 向量缓存文件")
 	mode := flag.String("mode", "vector", "检索模式：vector=纯向量(基线) / bm25=纯关键词 / hybrid=向量+BM25 RRF融合")
 	rerankMode := flag.String("rerank", "none", "重排模式：none=不重排 / llm=豆包LLM重排(关思考) / viking=VikingDB专用重排模型(需VOLC_AK/SK)")
 	rdepth := flag.Int("rdepth", 30, "进入重排的候选深度（检索阶段先取该数量候选，重排后再截断到 -k）")
+	cachedOnly := flag.Bool("cached-only", false, "只评测已有合法向量缓存的题目，BM25 同样使用该子集")
+	reportDir := flag.String("report-dir", "eval/reports", "报告目录，可指向本地临时目录")
+	limit := flag.Int("limit", 0, "只评测前 N 条（0 表示全部）；用于小样本重排实测")
 	flag.Parse()
+	if *k < 1 || *rdepth < 1 {
+		log.Fatal("-k 和 -rdepth 必须大于 0")
+	}
+	// 报告可只展示前 k 项，但固定指标至少需要检索前 8 项。
+	rankDepth := max(*k, 8)
+	reorderDepth := max(*rdepth, rankDepth)
 
 	switch *mode {
 	case "vector", "bm25", "hybrid":
@@ -158,11 +176,6 @@ func main() {
 
 	if err := config.Load(); err != nil {
 		log.Fatalf("配置加载失败: %v", err)
-	}
-	if *mode != "bm25" { // bm25 纯关键词模式不需要向量化
-		if config.AppConfig.DoubaoAPIKey == "" {
-			log.Fatal("缺少 ARK_API_KEY，请确认 server/.env 已配置")
-		}
 	}
 
 	// 0. 构造重排器（rerank=none 时为 nil，检索流程与原版完全一致）
@@ -204,15 +217,35 @@ func main() {
 
 	// 3. query 向量化（走缓存，缺失的批量请求）；bm25 纯关键词模式跳过
 	cache := loadQueryCache(*cachePath, store.Model)
-	if *mode != "bm25" {
-		client := ai.NewSeedClient()
+	fullSize := len(cases)
+	if *cachedOnly {
+		kept := cases[:0]
+		for _, c := range cases {
+			if len(cache.Vecs[c.Query]) == store.Dimension && store.Dimension > 0 {
+				kept = append(kept, c)
+			}
+		}
+		cases = kept
+		if len(cases) == 0 {
+			log.Fatal("没有与索引模型及维度匹配的缓存查询")
+		}
+		log.Printf("[eval] 离线同题子集 %d/%d", len(cases), fullSize)
+	}
+	if *limit > 0 && *limit < len(cases) {
+		cases = cases[:*limit]
+	}
+	if *mode != "bm25" && !*cachedOnly {
 		var missing []Case
 		for _, c := range cases {
-			if _, ok := cache.Vecs[c.Query]; !ok {
+			if len(cache.Vecs[c.Query]) != store.Dimension {
 				missing = append(missing, c)
 			}
 		}
 		if len(missing) > 0 {
+			if config.AppConfig.DoubaoAPIKey == "" || config.AppConfig.DoubaoEmbeddingModel != store.Model {
+				log.Fatal("缺少与索引一致的 ARK 向量化配置；可使用 -cached-only")
+			}
+			client := ai.NewSeedClient()
 			log.Printf("[eval] %d 条 query 未命中缓存，批量向量化中…", len(missing))
 			texts := make([]string, len(missing))
 			for i, c := range missing {
@@ -242,11 +275,13 @@ func main() {
 		log.Printf("[eval] BM25 倒排索引构建完成（%d 切片）", store.ChunkCount)
 	}
 	results := make([]caseResult, 0, len(cases))
+	timings := make([]time.Duration, 0, len(cases))
 	for qi, c := range cases {
+		started := time.Now()
 		// 重排模式下先取 rdepth 个候选，重排后再截断到 k
-		depth := *k
+		depth := rankDepth
 		if reranker != nil {
-			depth = *rdepth
+			depth = reorderDepth
 		}
 		var hits []knowledge.Hit
 		switch *mode {
@@ -265,7 +300,7 @@ func main() {
 			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 			scores, err := reranker.Rerank(ctx, c.Query, docs)
 			cancel()
-			if err != nil {
+			if err != nil || len(scores) != len(hits) {
 				rerankFails++
 				log.Printf("[eval] %s 重排失败（保留原序）: %v", c.ID, err)
 			} else {
@@ -277,69 +312,113 @@ func main() {
 				}
 				hits = reordered
 			}
-			if len(hits) > *k {
-				hits = hits[:*k]
-			}
+			hits = hits[:min(rankDepth, len(hits))]
 		}
 		if reranker != nil && (qi+1)%25 == 0 {
 			log.Printf("[eval] 重排进度 %d/%d（失败 %d）", qi+1, len(cases), rerankFails)
 		}
-		fileWant := map[string]bool{}
-		for _, s := range c.Expected {
-			fileWant[s] = true
-		}
-		rank, hitTitle := 0, ""
-		entries := make([]topEntry, 0, len(hits))
-		for i, h := range hits {
+		timings = append(timings, time.Since(started))
+		rank, hitTitle := expectedRank(c, hits)
+		recall := targetRecall(c, hits[:min(8, len(hits))])
+		shown := hits[:min(*k, len(hits))]
+		entries := make([]topEntry, 0, len(shown))
+		for _, h := range shown {
 			entries = append(entries, topEntry{
 				Source: h.Chunk.Source,
 				Title:  h.Chunk.Title,
 				Score:  float32(int(h.Score*1000+0.5)) / 1000,
 			})
-			if rank == 0 && chunkMatches(c, h.Chunk, fileWant) {
-				rank = i + 1
-				hitTitle = h.Chunk.Title
-			}
 		}
 		results = append(results, caseResult{
 			ID: c.ID, Query: c.Query, Category: c.Category, QType: c.QType,
 			Difficulty: c.Difficulty, Granularity: c.granularity(),
-			Rank: rank, HitTitle: hitTitle, TopK: entries,
-			Expected: c.Expected, ExpectedChunks: c.ExpectedChunks,
+			Rank: rank, HitTitle: hitTitle, TopK: entries, TargetRecall8: recall,
+			Expected: c.Expected, ExpectedChunks: c.ExpectedChunks, RequireAll: c.RequireAll,
 		})
 	}
 
 	// 5. 汇总 + 落盘 + 打印
 	rep := buildReport(*tag, *mode, store, *k, results)
+	sort.Slice(timings, func(i, j int) bool { return timings[i] < timings[j] })
+	rep.EvaluatedFrom = fullSize
+	if len(timings) != 0 {
+		rep.P50MS = float64(timings[(len(timings)*50-1)/100]) / float64(time.Millisecond)
+		rep.P95MS = float64(timings[(len(timings)*95-1)/100]) / float64(time.Millisecond)
+	}
 	if reranker != nil {
 		rep.Rerank = reranker.Name()
-		rep.RerankDepth = *rdepth
+		rep.RerankDepth = reorderDepth
 		rep.RerankFails = rerankFails
 	}
-	writeReport(rep)
+	writeReport(rep, *reportDir)
 	printReport(rep)
 }
 
-// chunkMatches 是评测判定的唯一口径（单点真相）：
-//   - 切片级标注：切片来源文件必须相同，且切片面包屑标题包含指定小标题；
-//   - 文件级标注：切片来源文件名命中即可（旧口径，宽松）。
-func chunkMatches(c Case, ch knowledge.Chunk, fileWant map[string]bool) bool {
+func targetRecall(c Case, hits []knowledge.Hit) float64 {
+	var covered, total int
 	if len(c.ExpectedChunks) > 0 {
-		for _, ec := range c.ExpectedChunks {
-			if ch.Source != ec.Source {
-				continue
-			}
-			if ec.TitleExact != "" {
-				if ch.Title == ec.TitleExact {
-					return true
+		total = len(c.ExpectedChunks)
+		for _, target := range c.ExpectedChunks {
+			for _, hit := range hits {
+				if target.matches(hit.Chunk) {
+					covered++
+					break
 				}
-			} else if strings.Contains(ch.Title, ec.TitleContains) {
-				return true
 			}
 		}
+	} else {
+		total = len(c.Expected)
+		for _, target := range c.Expected {
+			for _, hit := range hits {
+				if target == hit.Chunk.Source {
+					covered++
+					break
+				}
+			}
+		}
+	}
+	if total == 0 {
+		return 0
+	}
+	return float64(covered) / float64(total)
+}
+
+func (e ExpectedChunk) matches(ch knowledge.Chunk) bool {
+	if ch.Source != e.Source {
 		return false
 	}
-	return fileWant[ch.Source]
+	if e.TitleExact != "" && ch.Title != e.TitleExact {
+		return false
+	}
+	if e.TitleContains != "" && !strings.Contains(ch.Title, e.TitleContains) {
+		return false
+	}
+	body := strings.TrimPrefix(ch.Content, "【"+ch.Title+"】\n")
+	return strings.Contains(body, e.BodyContains)
+}
+
+func expectedRank(c Case, hits []knowledge.Hit) (int, string) {
+	targets := c.ExpectedChunks
+	if len(targets) == 0 {
+		for _, source := range c.Expected {
+			targets = append(targets, ExpectedChunk{Source: source})
+		}
+	}
+	matched := make([]bool, len(targets))
+	remaining := len(targets)
+	for i, h := range hits {
+		for j, target := range targets {
+			if matched[j] || !target.matches(h.Chunk) {
+				continue
+			}
+			matched[j] = true
+			remaining--
+			if !c.RequireAll || remaining == 0 {
+				return i + 1, h.Chunk.Title
+			}
+		}
+	}
+	return 0, ""
 }
 
 func loadCases(path string) ([]Case, error) {
@@ -349,6 +428,8 @@ func loadCases(path string) ([]Case, error) {
 	}
 	defer f.Close()
 	var out []Case
+	ids := map[string]bool{}
+	queries := map[string]bool{}
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 1<<20), 1<<20)
 	lineNo := 0
@@ -362,12 +443,17 @@ func loadCases(path string) ([]Case, error) {
 		if err := json.Unmarshal(line, &c); err != nil {
 			return nil, fmt.Errorf("第%d行 JSON 错误: %w", lineNo, err)
 		}
+		query := strings.ToLower(strings.Join(strings.Fields(c.Query), ""))
+		if strings.TrimSpace(c.ID) == "" || query == "" || ids[c.ID] || queries[query] {
+			return nil, fmt.Errorf("第%d行 %s 的 ID 或问题为空或重复", lineNo, c.ID)
+		}
+		ids[c.ID], queries[query] = true, true
 		if len(c.Expected) == 0 && len(c.ExpectedChunks) == 0 {
 			return nil, fmt.Errorf("第%d行 %s 缺少 expected 或 expected_chunks", lineNo, c.ID)
 		}
 		for i, ec := range c.ExpectedChunks {
-			if ec.Source == "" || (ec.TitleContains == "" && ec.TitleExact == "") {
-				return nil, fmt.Errorf("第%d行 %s expected_chunks[%d] 缺少 source 或 title_contains/title_exact", lineNo, c.ID, i)
+			if ec.Source == "" || (ec.TitleContains == "") == (ec.TitleExact == "") {
+				return nil, fmt.Errorf("第%d行 %s expected_chunks[%d] 需要 source 和一种标题匹配", lineNo, c.ID, i)
 			}
 		}
 		out = append(out, c)
@@ -416,6 +502,7 @@ func buildReport(tag, mode string, store *knowledge.Store, k int, results []case
 	rep.Overall["all"] = aggregate(results, func(c caseResult) bool { return true })
 	rep.Overall["file"] = aggregate(results, func(c caseResult) bool { return c.Granularity == "file" })
 	rep.Overall["chunk"] = aggregate(results, func(c caseResult) bool { return c.Granularity == "chunk" })
+	rep.Overall["all_targets"] = aggregate(results, func(c caseResult) bool { return c.RequireAll })
 	for _, key := range []string{"item", "announce", "mechanism"} {
 		rep.ByCategory[key] = aggregate(results, func(c caseResult) bool { return c.Category == key })
 	}
@@ -440,6 +527,7 @@ func aggregate(results []caseResult, pick func(caseResult) bool) metrics {
 			continue
 		}
 		m.N++
+		m.TargetRecall8 += r.TargetRecall8
 		if r.Rank > 0 && r.Rank <= 1 {
 			m.HitAt1++
 		}
@@ -452,7 +540,7 @@ func aggregate(results []caseResult, pick func(caseResult) bool) metrics {
 		if r.Rank > 0 && r.Rank <= 8 {
 			m.HitAt8++
 		}
-		if r.Rank > 0 {
+		if r.Rank > 0 && r.Rank <= 8 {
 			m.MRR8 += 1.0 / float64(r.Rank)
 		}
 	}
@@ -464,11 +552,11 @@ func aggregate(results []caseResult, pick func(caseResult) bool) metrics {
 	m.HitAt5 /= float64(m.N)
 	m.HitAt8 /= float64(m.N)
 	m.MRR8 /= float64(m.N)
+	m.TargetRecall8 /= float64(m.N)
 	return m
 }
 
-func writeReport(rep *report) {
-	dir := "eval/reports"
+func writeReport(rep *report, dir string) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		log.Printf("[eval] 报告目录创建失败: %v", err)
 		return
@@ -479,7 +567,7 @@ func writeReport(rep *report) {
 		log.Printf("[eval] 报告写入失败: %v", err)
 		return
 	}
-	log.Printf("[eval] 完整报告（含 badcase TopK）：eval/reports/%s", name)
+	log.Printf("[eval] 完整报告（含 badcase TopK）：%s", filepath.Join(dir, name))
 }
 
 func printReport(rep *report) {
@@ -497,6 +585,9 @@ func printReport(rep *report) {
 	}
 	if rep.Overall["file"].N > 0 {
 		printMetrics("  文件级标注 ", rep.Overall["file"])
+	}
+	if rep.Overall["all_targets"].N > 0 {
+		printMetrics("  全目标题     ", rep.Overall["all_targets"])
 	}
 	fmt.Println("--- 按类目 ---")
 	keys := make([]string, 0, len(rep.ByCategory))
@@ -572,6 +663,10 @@ func truncate(s string, n int) string {
 
 // describeExpected 把一条 case 的期望目标格式化成可读串，用于 badcase 输出
 func describeExpected(c caseResult) string {
+	separator := " 或 "
+	if c.RequireAll {
+		separator = " 且 "
+	}
 	if len(c.ExpectedChunks) > 0 {
 		parts := make([]string, len(c.ExpectedChunks))
 		for i, ec := range c.ExpectedChunks {
@@ -580,8 +675,11 @@ func describeExpected(c caseResult) string {
 				title = "=" + ec.TitleExact
 			}
 			parts[i] = fmt.Sprintf("%s > 「%s」", ec.Source, title)
+			if ec.BodyContains != "" {
+				parts[i] += " 正文含「" + ec.BodyContains + "」"
+			}
 		}
-		return "切片 " + strings.Join(parts, " 或 ")
+		return "切片 " + strings.Join(parts, separator)
 	}
-	return "文件 " + strings.Join(c.Expected, " 或 ")
+	return "文件 " + strings.Join(c.Expected, separator)
 }
