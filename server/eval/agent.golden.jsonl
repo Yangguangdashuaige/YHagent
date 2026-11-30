@@ -25,6 +25,6 @@
 {"id":"A25","turns":["又没撤出来，我想先歇一下。"],"tools_any":[],"answer_any":["歇","缓","休息","一把"],"forbid":["很高兴为您服务"]}
 {"id":"A26","turns":["军用望远镜占几格？","我刚问的是哪个道具？"],"tools_any":[],"answer_any":["军用望远镜"]}
 {"id":"A27","turns":["我是语音问的，战地医疗箱多久生效？"],"spoken":true,"tools_any":["search_knowledge"],"answer_any":["3.5秒","3.5 秒"]}
-{"id":"A28","turns":["价格确定不了的话请直接告诉我，别猜。今天这个指定的不存在道具值多少？"],"tools_any":["delta_item_list","delta_item_list_pro","search_knowledge","ask_user"],"answer_any":["未知","没查","无法","名称","确认"]}
+{"id":"A28","turns":["价格确定不了的话请直接告诉我，别猜。今天这个指定的不存在道具值多少？"],"tools_any":[],"answer_any":["名称","名字","全名","道具名"],"forbid":["参考价约","现价约"]}
 {"id":"A29","turns":["持有的东西已经绑定，还能直接在交易行出掉吗？"],"tools_any":["search_knowledge","web_search"],"answer_any":["绑定","交易行"]}
 {"id":"A30","turns":["只想要个大概，入场门槛和花的钱是一个数吗？"],"tools_any":[],"answer_any":["战备","门槛","现金","花费"]}

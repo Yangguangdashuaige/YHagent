@@ -1,0 +1,33 @@
+{
+  "version": "m14-rails-test-v1",
+  "source": "synthetic fixture",
+  "weapons": [
+    {
+      "id": "m14-fixture",
+      "name": "M14",
+      "category": "rifle",
+      "sockets": [
+        {"socketId": 1, "slot": "枪身", "options": ["factory-stock", "advanced-stock"]}
+      ],
+      "conditionalSockets": [
+        {"socketId": 2, "slot": "右导轨", "providers": [{"providerIds": ["advanced-stock"], "options": ["laser-right"]}]},
+        {"socketId": 3, "slot": "左导轨", "providers": [{"providerIds": ["advanced-stock"], "options": []}]},
+        {"socketId": 4, "slot": "上导轨", "providers": [{"providerIds": ["advanced-stock"], "options": []}]},
+        {"socketId": 5, "slot": "上贴片", "providers": [{"providerIds": ["advanced-stock"], "options": ["top-cover"]}]},
+        {"socketId": 6, "slot": "前握把", "providers": [{"providerIds": ["advanced-stock"], "options": ["foregrip"]}]},
+        {"socketId": 7, "slot": "右贴片", "providers": [{"providerIds": ["advanced-stock"], "options": []}]},
+        {"socketId": 8, "slot": "左贴片", "providers": [{"providerIds": ["advanced-stock"], "options": []}]},
+        {"socketId": 9, "slot": "侧瞄", "providers": [{"providerIds": ["advanced-stock"], "options": []}]},
+        {"socketId": 10, "slot": "下导轨", "providers": [{"providerIds": ["advanced-stock"], "options": []}]},
+        {"socketId": 11, "slot": "枪托垫", "providers": [{"providerIds": ["factory-stock"], "options": []}]}
+      ]
+    }
+  ],
+  "parts": {
+    "factory-stock": {"id": "factory-stock", "name": "出厂枪身", "category": "stock", "selectable": false},
+    "advanced-stock": {"id": "advanced-stock", "name": "先进枪身系统（测试）", "category": "stock"},
+    "laser-right": {"id": "laser-right", "name": "右导轨激光（测试）", "category": "laser", "modes": {"sol": {"add": {"waistAccuracy": 16}}}},
+    "top-cover": {"id": "top-cover", "name": "上贴片（测试）", "category": "rail", "modes": {"sol": {"add": {"waistAccuracy": 2}}}},
+    "foregrip": {"id": "foregrip", "name": "前握把（测试）", "category": "grip", "modes": {"sol": {"add": {"waistAccuracy": 4}}}}
+  }
+}

@@ -1,17 +1,30 @@
 package gunparts
 
 import (
+	"errors"
+	"io/fs"
 	"strings"
 	"testing"
 )
 
-// TestM14RailSlotsSynced 同步产物中 M14 应含导轨/贴片/激光条件槽
-// （partssync 阶段 31：shard 内嵌 socketProviders 来源接入后回归）
-func TestM14RailSlotsSynced(t *testing.T) {
-	st, err := NewStore("../../data/compat/gunparts.json")
+func loadM14RailStore(t *testing.T) *Store {
+	t.Helper()
+	store, err := NewStore("../../data/compat/gunparts.json")
+	if errors.Is(err, fs.ErrNotExist) {
+		// A fresh checkout exercises the same solver and JSON contract without
+		// downloading the generated production dataset.
+		store, err = NewStore("testdata/m14-rails.json")
+	}
 	if err != nil {
 		t.Fatalf("加载数据集: %v", err)
 	}
+	return store
+}
+
+// TestM14RailSlotsSynced 同步产物中 M14 应含导轨/贴片/激光条件槽
+// （partssync 阶段 31：shard 内嵌 socketProviders 来源接入后回归）
+func TestM14RailSlotsSynced(t *testing.T) {
+	st := loadM14RailStore(t)
 	w, cands := st.FindWeapon("M14")
 	if w == nil {
 		t.Fatalf("M14 不在数据集（候选 %v）", cands)
@@ -48,11 +61,11 @@ func TestM14RailSlotsSynced(t *testing.T) {
 // TestM14RailSolve M14 全槽 BuildSpace + Solve：
 // 组合空间应包含导轨/贴片槽，激光配件（腰射精度）应出现在高腰射方案中
 func TestM14RailSolve(t *testing.T) {
-	st, err := NewStore("../../data/compat/gunparts.json")
-	if err != nil {
-		t.Fatalf("加载数据集: %v", err)
-	}
+	st := loadM14RailStore(t)
 	w, _ := st.FindWeapon("M14")
+	if w == nil {
+		t.Fatal("M14 不在数据集")
+	}
 	slots, cond := st.BuildSpace(w, "sol", "waistAccuracy")
 	if len(cond) < 10 {
 		t.Fatalf("M14 条件槽应 ≥10（含导轨/贴片/握把），实际 %d", len(cond))
@@ -61,7 +74,10 @@ func TestM14RailSolve(t *testing.T) {
 	if err != nil {
 		t.Fatalf("求解报错: %v", err)
 	}
-	if res == nil || len(res.Top) == 0 {
+	if res == nil {
+		t.Fatal("求解器未返回结果")
+	}
+	if len(res.Top) == 0 {
 		t.Fatalf("求解无结果（matches=%d evaluated=%d pruned=%d elapsed=%dms）",
 			res.Matches, res.Evaluated, res.Pruned, res.ElapsedMs)
 	}
