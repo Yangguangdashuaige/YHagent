@@ -61,7 +61,7 @@ const overlay = new ObsOverlay();
 const modelsDir = process.env.YHAGENT_MODELS_DIR || (app.isPackaged ? join(process.resourcesPath, 'speech-models') :
   fileURLToPath(new URL('../.models/', import.meta.url)));
 const speech = new OfflineSpeech(modelsDir);
-const voiceStages = { microphone: '麦克风就绪', sample: '收到音频', preview: '首段转录', ready: '转录完成', error: '录音失败' };
+const voiceStages = { microphone: '麦克风就绪', sample: '收到音频', preview: '首段转录', release: '松开说话键', ready: '转录完成', error: '录音失败' };
 const voiceFailures = {
   short: '录音太短，按住说话后再松开。', silent: '没有录到清晰的语音。',
   permission: '麦克风权限被拒绝，请检查 Windows 隐私设置。', missing: '找不到可用的麦克风。',
@@ -273,6 +273,7 @@ function onlineAdapter() {
   const scope = conversationScope();
   const online = connectDesktopYHagent({
     ...config,
+    clientVersion: app.getVersion(),
     getSession: source => scope === conversationScope() ? (source === 'live' ? liveServerSession : serverSession) : undefined,
     saveSession: (id, source) => saveServerSession(id, source, scope),
     allowScreen: () => config.screenRead && !config.gaming,
@@ -641,6 +642,7 @@ function bind(channel, allowed, handler) {
 
 function bindIpc() {
   bind('state', ['pet', 'panel', 'bubble'], () => displayState());
+  bind('reply-rendered', ['panel', 'bubble'], id => runtime.markRendered(id));
   bind('figure-texture', ['pet'], kind => {
     const path = kind === 'puff' ? './art/puff/idle.png' : kind === 'operator' ? './art/rain-operator/idle.png' : null;
     return path ? readFile(new URL(path, import.meta.url), 'base64') : null;
@@ -702,6 +704,17 @@ function bindIpc() {
       return { ok: true };
     } catch (error) { return { ok: false, error: error.message }; }
   });
+  bind('open-trace', ['panel'], async id => {
+    const reply = runtime.snapshot().messages.find(message => message.id === id);
+    if (!config.url || reply?.rating !== -1 || !/^t_[0-9a-f]{16}$/.test(reply.traceId || '')) return;
+    const target = new URL(normalizeEndpoint(config.url));
+    if (!['https:', 'http:'].includes(target.protocol) || target.username || target.password) return;
+    target.pathname = target.pathname.replace(/\/v1\/?$/, '/trace.html');
+    target.search = '';
+    target.hash = '';
+    target.searchParams.set('trace', reply.traceId);
+    await shell.openExternal(target.href);
+  });
   bind('loadout-draft', ['panel'], () => loadoutDraft);
   bind('memory', ['panel'], async (method, key, value) => {
     if (!config.url || !config.token || !['GET', 'PUT', 'DELETE'].includes(method)) return { ok: false, error: '请使用账号令牌连接。' };
@@ -753,7 +766,7 @@ function bindIpc() {
   });
   bind('voice-preview', ['panel'], (samples, id) => transcript.preview(id, samples));
   bind('voice-stage', ['panel'], (id, stage) => {
-    if (stage === 'microphone' || stage === 'sample') return transcript.stage(id, stage);
+    if (stage === 'microphone' || stage === 'sample' || stage === 'release') return transcript.stage(id, stage);
     if (Object.hasOwn(voiceFailures, stage) && transcript.fail(id, voiceFailures[stage])) {
       clearTimeout(transcriptTimer);
       transcriptTimer = setTimeout(() => transcript.cancel(id), 2800);
@@ -766,7 +779,7 @@ function bindIpc() {
       if (!result || config.gaming) throw new Error('录音已取消。');
       const { text, source } = result;
       if (text && source === 'shortcut' && config.voiceHotkey) {
-        runtime.submit(text, undefined, { spoken: true });
+        runtime.submit(text, undefined, { spoken: true, timing: transcript.timing(id) });
         transcriptTimer = setTimeout(() => transcript.cancel(id), 1200);
         return { ok: true, text, sent: true };
       }

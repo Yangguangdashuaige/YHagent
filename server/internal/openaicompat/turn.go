@@ -170,6 +170,7 @@ func (f *Facade) RunTurn(ctx context.Context, req ChatRequest, ev TurnEvents) (r
 	parentID := relayReceiptTurnID(history.Messages)
 	question := turnInput(req.Messages, parentID != "")
 	span := trace.Start(sessionIDForFacade, question, 0)
+	span.Identify("legacy", "", "")
 	span.ContinueFrom(parentID)
 	span.NoteMode("coopanion")
 	ctx = trace.WithSpan(ctx, span)

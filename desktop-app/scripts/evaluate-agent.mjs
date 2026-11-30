@@ -4,13 +4,17 @@ import { connectDesktopYHagent } from '../src/yhagent.mjs';
 
 const rows = (await readFile(new URL('../../server/eval/agent.golden.jsonl', import.meta.url), 'utf8'))
   .trim().split(/\r?\n/).map(line => JSON.parse(line));
-assert.equal(rows.length, 30);
+assert.ok(rows.length >= 30);
 assert.equal(new Set(rows.map(row => row.id)).size, rows.length);
 for (const row of rows) {
-  assert.match(row.id, /^A\d{2}$/);
+  assert.match(row.id, /^A\d{2,}$/);
+  assert.ok(Number(row.id.slice(1)) > 0, '草稿必须分配未使用的正编号');
   assert.ok(row.turns.length && row.turns.every(term => typeof term === 'string' && term.trim()));
   assert.ok(row.tools_any.every(tool => /^(delta_|search_|web_search$|ask_user$)/.test(tool)));
   assert.ok(row.answer_any.length && row.answer_any.every(term => typeof term === 'string' && term.trim()));
+  for (const key of ['answer_all', 'forbid']) {
+    if (row[key] !== undefined) assert.ok(Array.isArray(row[key]) && row[key].every(term => typeof term === 'string' && term.trim()));
+  }
 }
 if (process.argv.includes('--validate')) {
   console.log(`已验证 ${rows.length} 条 Agent 评测用例。`);
@@ -56,7 +60,9 @@ async function evaluate() {
       }
       const normalized = (answer + '\n' + clarification).toLowerCase();
       const ok = (row.tools_any.length === 0 || row.tools_any.some(name => tools.has(name))) &&
-        row.answer_any.some(term => normalized.includes(term.toLowerCase())) && !(row.forbid ?? []).some(term => normalized.includes(term.toLowerCase()));
+        row.answer_any.some(term => normalized.includes(term.toLowerCase())) &&
+        (row.answer_all ?? []).every(term => normalized.includes(term.toLowerCase())) &&
+        !(row.forbid ?? []).some(term => normalized.includes(term.toLowerCase()));
       if (ok) passed++;
       console.log(`${row.id} ${ok ? 'PASS' : 'FAIL'} tools=${[...tools].join(',')} tokens=${tokens} ms=${Math.round(performance.now() - started)}`);
     } catch (error) { console.log(`${row.id} ERROR ${error.name}`); }

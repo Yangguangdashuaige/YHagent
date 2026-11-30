@@ -101,7 +101,7 @@ if (Test-Path $gunparts) {
 
 # 关键：Windows 检出可能是 CRLF，bash 执行 CRLF 脚本会报 '\r' 错误，统一转 LF（无 BOM）
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-foreach ($name in 'install.sh', 'update.sh') {
+foreach ($name in 'install.sh', 'update.sh', 'healthcheck.sh') {
     $p = Join-Path $stage $name
     $text = [System.IO.File]::ReadAllText($p) -replace "`r`n", "`n"
     [System.IO.File]::WriteAllText($p, $text, $utf8NoBom)

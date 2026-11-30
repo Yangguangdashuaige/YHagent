@@ -18,6 +18,7 @@ import (
 	"yhagent-server/internal/ai"
 	"yhagent-server/internal/data/deltaapi"
 	"yhagent-server/internal/knowledge"
+	"yhagent-server/internal/trace"
 )
 
 type regressionModel struct{ cancelled chan struct{} }
@@ -27,7 +28,8 @@ func (m regressionModel) ChatStream(ctx context.Context, history []chat.ChatComp
 	input, _ := json.Marshal(history)
 	state := string(input)
 	current := history[len(history)-1].OneOf
-	usage(chat.CompletionUsage{PromptTokens: 11, CompletionTokens: 4, TotalTokens: 15})
+	usage(chat.CompletionUsage{PromptTokens: 11, CompletionTokens: 4, TotalTokens: 15,
+		PromptTokensDetails: chat.PromptTokensDetails{CachedTokens: 4}})
 	call := func(name, args string) chat.ChatCompletionMessageToolCall {
 		return chat.ChatCompletionMessageToolCall{ID: "call_" + name, Type: chat.ToolTypeFunction,
 			Function: chat.ChatCompletionMessageToolCallFunction{Name: name, Arguments: args}}
@@ -141,7 +143,10 @@ func TestDesktopAgentRoundTrip(t *testing.T) {
 	knowledge.RegisterTool(agent.Tools(), &knowledge.Store{Chunks: []knowledge.Chunk{
 		{ID: 1, Source: "操作指南.md", Title: "夜视仪怎么启用", Content: "装备夜视仪以后使用快捷键 N 开启夜视。"},
 	}}, nil, nil)
-	srv, err := New(Config{Token: "test-token", Chat: agent, ChatRPMPerIP: -1, Feedback: ai.NewFeedbackService(feedback)})
+	t.Setenv("TRACE_CAPTURE_TEXT", "0")
+	rec := trace.NewRecorder(t.TempDir(), 7)
+	t.Cleanup(rec.Close)
+	srv, err := New(Config{Token: "test-token", AdminToken: "test-admin", Tracer: rec, Chat: agent, ChatRPMPerIP: -1, Feedback: ai.NewFeedbackService(feedback)})
 	if err != nil {
 		t.Fatal(err)
 	}

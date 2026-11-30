@@ -50,12 +50,16 @@ const defaultKeepDays = 7
 
 // LLMRound 一轮豆包流式调用的观测数据
 type LLMRound struct {
-	Round            int   `json:"round"`                       // 第几轮（1 起）
-	MS               int64 `json:"ms"`                          // 该轮总耗时
-	PromptTokens     int32 `json:"prompt_tokens,omitempty"`     // 输入 token（上游未返回 usage 时为 0）
-	CompletionTokens int32 `json:"completion_tokens,omitempty"` // 输出 token
-	TotalTokens      int32 `json:"total_tokens,omitempty"`
-	ReasoningChars   int   `json:"reasoning_chars,omitempty"` // 思考模型推理流字符数（普通模型为 0）
+	Round            int    `json:"round"`                       // 第几轮（1 起）
+	MS               int64  `json:"ms"`                          // 该轮总耗时
+	PromptTokens     int32  `json:"prompt_tokens,omitempty"`     // 输入 token（上游未返回 usage 时为 0）
+	CompletionTokens int32  `json:"completion_tokens,omitempty"` // 输出 token
+	TotalTokens      int32  `json:"total_tokens,omitempty"`
+	ReasoningChars   int    `json:"reasoning_chars,omitempty"` // 思考模型推理流字符数（普通模型为 0）
+	OffsetMS         int64  `json:"offset_ms"`
+	CachedTokens     *int32 `json:"cached_tokens,omitempty"`
+	HistoryEstimate  int    `json:"history_estimate,omitempty"`
+	ToolEstimate     int    `json:"tool_result_estimate,omitempty"`
 }
 
 // ToolCall 一次工具调用的观测数据
@@ -68,6 +72,8 @@ type ToolCall struct {
 	OK          bool   `json:"ok"`                  // 是否成功（失败/超时/截断降级均为 false）
 	Error       string `json:"error,omitempty"`     // 失败原因摘要（成功为空）
 	CacheHit    *bool  `json:"cache_hit,omitempty"` // 三角洲缓存命中（非 delta 工具无此字段）
+	OffsetMS    int64  `json:"offset_ms"`
+	Outcome     string `json:"outcome,omitempty"`
 }
 
 // CompactInfo 一次上下文压缩的观测数据（会话超 token 预算时触发）
@@ -85,60 +91,77 @@ type DialogueLine struct {
 }
 
 type Record struct {
-	Dialogue      []DialogueLine `json:"dialogue,omitempty"`
-	ContinuedFrom string         `json:"continued_from,omitempty"`
-	TraceID       string         `json:"trace_id"`
-	Time          string         `json:"ts"` // RFC3339
-	SessionID     string         `json:"session_id"`
-	Query         string         `json:"query"`
-	Mode          string         `json:"mode,omitempty"` // 执行范式：reactive（反应式）/ plan（规划式，调用了 plan_and_execute）
-	Images        int            `json:"images"`         // 携带图片数
-	OK            bool           `json:"ok"`
-	Error         string         `json:"error,omitempty"`
-	TotalMS       int64          `json:"total_ms"`     // 请求总耗时
-	FirstTokMS    int64          `json:"first_tok_ms"` // 首 token 延迟（TTFT），0 = 未产生回答
-	LLMRounds     int            `json:"llm_rounds"`   // LLM 调用轮数
-	LLM           []LLMRound     `json:"llm,omitempty"`
-	Tools         []ToolCall     `json:"tools,omitempty"`
-	Compact       *CompactInfo   `json:"compact,omitempty"`     // 本次请求触发的上下文压缩
-	CacheHits     int            `json:"cache_hits"`            // delta 缓存命中次数
-	CacheMisses   int            `json:"cache_misses"`          // delta 缓存未命中次数
-	StaleServed   int            `json:"stale_served"`          // 上游失败回吐过期缓存次数
-	AnswerChars   int            `json:"answer_chars"`          // 最终回答字符数
-	AnswerText    string         `json:"answer_text,omitempty"` // 回答预览（前 ~160 字符，观测页直接看回答质量）
+	InputID        string         `json:"input_id,omitempty"`
+	Source         string         `json:"source,omitempty"`
+	ClientVersion  string         `json:"client_version,omitempty"`
+	Outcome        string         `json:"outcome,omitempty"`
+	FirstTokenSeen bool           `json:"first_token_seen,omitempty"`
+	Stages         []Stage        `json:"stages,omitempty"`
+	Retrieval      []Retrieval    `json:"retrieval,omitempty"`
+	Cited          []string       `json:"cited,omitempty"`
+	Dialogue       []DialogueLine `json:"dialogue,omitempty"`
+	ContinuedFrom  string         `json:"continued_from,omitempty"`
+	TraceID        string         `json:"trace_id"`
+	Time           string         `json:"ts"` // RFC3339
+	SessionID      string         `json:"session_id"`
+	Query          string         `json:"query"`
+	Mode           string         `json:"mode,omitempty"` // 执行范式：reactive（反应式）/ plan（规划式，调用了 plan_and_execute）
+	Images         int            `json:"images"`         // 携带图片数
+	OK             bool           `json:"ok"`
+	Error          string         `json:"error,omitempty"`
+	TotalMS        int64          `json:"total_ms"`     // 请求总耗时
+	FirstTokMS     int64          `json:"first_tok_ms"` // 首 token 延迟（TTFT），0 = 未产生回答
+	LLMRounds      int            `json:"llm_rounds"`   // LLM 调用轮数
+	LLM            []LLMRound     `json:"llm,omitempty"`
+	Tools          []ToolCall     `json:"tools,omitempty"`
+	Compact        *CompactInfo   `json:"compact,omitempty"`     // 本次请求触发的上下文压缩
+	CacheHits      int            `json:"cache_hits"`            // delta 缓存命中次数
+	CacheMisses    int            `json:"cache_misses"`          // delta 缓存未命中次数
+	StaleServed    int            `json:"stale_served"`          // 上游失败回吐过期缓存次数
+	AnswerChars    int            `json:"answer_chars"`          // 最终回答字符数
+	AnswerText     string         `json:"answer_text,omitempty"` // 回答预览（前 ~160 字符，观测页直接看回答质量）
 }
 
 // Span 请求级 trace 累积器。Agent 在请求入口 Start，结束时 End 落盘；
 // 中间各埋点通过 context 拿到 Span（可能为 nil，全部方法 nil 安全）。
 // 同轮多个工具并行执行时会并发调用各记录方法，内部用互斥锁保证安全。
 type Span struct {
-	dialogue      []DialogueLine
-	dialogueBytes int
-	continuedFrom string
-	mu            sync.Mutex
-	rec           *Recorder
-	traceID       string
-	sessionID     string
-	query         string
-	images        int
-	start         time.Time
-	firstChunk    time.Time
-	llm           []LLMRound
-	tools         []ToolCall
-	compact       *CompactInfo
-	mode          string
-	cacheHits     int
-	cacheMiss     int
-	staleServed   int
-	answer        int    // 回答字符数
-	answerPrev    string // 回答预览（前 ~160 字符）
+	source, version, outcome, inputID string
+	stages                            []Stage
+	retrieval                         []Retrieval
+	candidates                        []citation
+	cited                             []string
+	ended                             bool
+	dialogue                          []DialogueLine
+	dialogueBytes                     int
+	continuedFrom                     string
+	mu                                sync.Mutex
+	rec                               *Recorder
+	traceID                           string
+	sessionID                         string
+	query                             string
+	images                            int
+	start                             time.Time
+	firstChunk                        time.Time
+	llm                               []LLMRound
+	tools                             []ToolCall
+	compact                           *CompactInfo
+	mode                              string
+	cacheHits                         int
+	cacheMiss                         int
+	staleServed                       int
+	answer                            int    // 回答字符数
+	answerPrev                        string // 回答预览（前 ~160 字符）
 }
 
 type spanKey struct{}
 
 // Start 为一次请求开启 trace。全局 Recorder 未启用时返回 nil（后续所有方法 no-op）。
 func Start(sessionID, query string, images int) *Span {
-	r := Default
+	return Default.Start(sessionID, query, images, time.Now())
+}
+
+func (r *Recorder) Start(sessionID, query string, images int, started time.Time) *Span {
 	if r == nil {
 		return nil
 	}
@@ -150,7 +173,7 @@ func Start(sessionID, query string, images int) *Span {
 		sessionID: sessionID,
 		query:     textPreview(query, queryPreviewMax),
 		images:    images,
-		start:     time.Now(),
+		start:     started,
 	}
 	s.AddDialogue("input", query)
 	return s
@@ -158,8 +181,11 @@ func Start(sessionID, query string, images int) *Span {
 
 // AddDialogue preserves line breaks. Only request input and outward replies belong here.
 func (s *Span) AddDialogue(role, text string) {
+	if s == nil || !s.rec.captureText {
+		return
+	}
 	text = strings.TrimSpace(text)
-	if s == nil || text == "" {
+	if text == "" {
 		return
 	}
 	s.mu.Lock()
@@ -222,6 +248,10 @@ func (s *Span) ID() string {
 
 // LLMRound 记录一轮 LLM 调用（耗时 + usage + 思考模型推理字符数）
 func (s *Span) LLMRound(ms int64, prompt, completion, total, reasoningChars int32) {
+	s.LLMRoundDetail(ms, prompt, completion, total, reasoningChars, nil, 0, 0)
+}
+
+func (s *Span) LLMRoundDetail(ms int64, prompt, completion, total, reasoningChars int32, cached *int32, history, tool int) {
 	if s == nil {
 		return
 	}
@@ -234,6 +264,8 @@ func (s *Span) LLMRound(ms int64, prompt, completion, total, reasoningChars int3
 		CompletionTokens: completion,
 		TotalTokens:      total,
 		ReasoningChars:   int(reasoningChars),
+		OffsetMS:         max(0, time.Since(s.start).Milliseconds()-ms),
+		CachedTokens:     cached, HistoryEstimate: history, ToolEstimate: tool,
 	})
 }
 
@@ -251,6 +283,14 @@ func (s *Span) FirstToken() {
 
 // ToolCall 记录一次工具调用（errMsg 为失败原因摘要，成功传空）
 func (s *Span) ToolCall(round int, name, args string, ms int64, resultBytes int, ok bool, errMsg string) {
+	outcome := "ok"
+	if !ok {
+		outcome = "error"
+	}
+	s.ToolResult(round, name, ms, resultBytes, outcome)
+}
+
+func (s *Span) ToolResult(round int, name string, ms int64, resultBytes int, outcome string) {
 	if s == nil {
 		return
 	}
@@ -259,11 +299,11 @@ func (s *Span) ToolCall(round int, name, args string, ms int64, resultBytes int,
 	s.tools = append(s.tools, ToolCall{
 		Round:       round,
 		Name:        name,
-		Args:        preview(args, argsPreviewMax),
 		MS:          ms,
 		ResultBytes: resultBytes,
-		OK:          ok,
-		Error:       textPreview(errMsg, errPreviewMax),
+		OK:          outcome == "ok",
+		Outcome:     outcome,
+		OffsetMS:    max(0, time.Since(s.start).Milliseconds()-ms),
 	})
 }
 
@@ -336,6 +376,13 @@ func (s *Span) Answer(text string) {
 	defer s.mu.Unlock()
 	s.answer = len([]rune(text))
 	s.answerPrev = textPreview(strings.TrimSpace(text), answerPreviewMax)
+	for _, c := range s.candidates {
+		if (c.url != "" && strings.Contains(text, "]("+c.url+")")) ||
+			(strings.HasSuffix(c.source, ".md") && strings.Contains(text, c.source)) ||
+			strings.Contains(text, "["+c.id+"]") {
+			s.cited = append(s.cited, c.id)
+		}
+	}
 }
 
 // End 结束请求并落盘。errMsg 非空表示请求失败。
@@ -344,16 +391,31 @@ func (s *Span) End(errMsg string) {
 		return
 	}
 	s.mu.Lock()
+	if s.ended {
+		s.mu.Unlock()
+		return
+	}
+	s.ended = true
+	outcome := s.outcome
+	if outcome == "" {
+		if errMsg == "" {
+			outcome = "ok"
+		} else {
+			outcome = "error"
+		}
+	}
 	rec := &Record{
+		Source: s.source, ClientVersion: s.version, Outcome: outcome, InputID: s.inputID,
+		Stages: s.stages, Retrieval: s.retrieval, Cited: s.cited, FirstTokenSeen: !s.firstChunk.IsZero(),
 		Dialogue:      s.dialogue,
 		ContinuedFrom: s.continuedFrom,
 		TraceID:       s.traceID,
-		Time:          s.start.Format(time.RFC3339),
+		Time:          s.start.Format(time.RFC3339Nano),
 		SessionID:     s.sessionID,
 		Query:         s.query,
 		Mode:          s.mode,
 		Images:        s.images,
-		OK:            errMsg == "",
+		OK:            outcome == "ok" || outcome == "replayed",
 		Error:         errMsg,
 		TotalMS:       time.Since(s.start).Milliseconds(),
 		LLMRounds:     len(s.llm),
@@ -370,6 +432,7 @@ func (s *Span) End(errMsg string) {
 		rec.FirstTokMS = s.firstChunk.Sub(s.start).Milliseconds()
 	}
 	s.mu.Unlock()
+	rec.scrub(s.rec.captureText)
 	s.rec.Write(rec)
 }
 
@@ -411,11 +474,14 @@ var Default *Recorder
 
 // Recorder trace 文件记录器，可并发使用
 type Recorder struct {
-	mu       sync.Mutex
-	dir      string
-	keepDays int
-	day      string // 当前写入文件对应的日期（20060102）
-	file     *os.File
+	captureText bool
+	stop        chan struct{}
+	closed      bool
+	mu          sync.Mutex
+	dir         string
+	keepDays    int
+	day         string // 当前写入文件对应的日期（20060102）
+	file        *os.File
 }
 
 // NewRecorder 创建记录器并初始化当日文件；失败返回 nil（调用方拿到的就是"关闭"状态）。
@@ -429,7 +495,7 @@ func NewRecorder(dir string, keepDays int) *Recorder {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil
 	}
-	r := &Recorder{dir: dir, keepDays: keepDays}
+	r := &Recorder{dir: dir, keepDays: keepDays, captureText: os.Getenv("TRACE_CAPTURE_TEXT") == "1", stop: make(chan struct{})}
 	if err := r.openLocked(time.Now()); err != nil {
 		return nil
 	}
@@ -469,6 +535,9 @@ func (r *Recorder) Write(rec *Record) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.closed {
+		return
+	}
 	if err := r.openLocked(time.Now()); err != nil {
 		return // 落盘失败只影响可观测性，不影响业务
 	}
@@ -549,6 +618,12 @@ func (r *Recorder) cleanupExpiredLocked(now time.Time) {
 	cutoff := now.AddDate(0, 0, -r.keepDays).Format("20060102")
 	for _, e := range entries {
 		name := e.Name()
+		if !e.IsDir() && (strings.HasPrefix(name, "client-") || strings.HasPrefix(name, "rating-")) && strings.HasSuffix(name, ".json") {
+			if info, err := e.Info(); err == nil && info.ModTime().Before(now.AddDate(0, 0, -r.keepDays)) {
+				_ = os.Remove(filepath.Join(r.dir, name))
+			}
+			continue
+		}
 		if e.IsDir() || !strings.HasPrefix(name, "trace-") || !strings.HasSuffix(name, ".jsonl") {
 			continue
 		}
@@ -566,6 +641,13 @@ func (r *Recorder) Close() {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.closed {
+		return
+	}
+	r.closed = true
+	if r.stop != nil {
+		close(r.stop)
+	}
 	if r.file != nil {
 		_ = r.file.Close()
 		r.file = nil
@@ -576,9 +658,16 @@ func (r *Recorder) Close() {
 func (r *Recorder) cleanupLoop() {
 	ticker := time.NewTicker(time.Hour)
 	defer ticker.Stop()
-	for range ticker.C {
-		r.mu.Lock()
-		r.cleanupExpiredLocked(time.Now())
-		r.mu.Unlock()
+	for {
+		select {
+		case <-r.stop:
+			return
+		case <-ticker.C:
+			r.mu.Lock()
+			if !r.closed {
+				r.cleanupExpiredLocked(time.Now())
+			}
+			r.mu.Unlock()
+		}
 	}
 }

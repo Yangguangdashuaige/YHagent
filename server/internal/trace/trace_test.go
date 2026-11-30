@@ -67,7 +67,7 @@ func TestRecorderWriteAndRecent(t *testing.T) {
 		t.Fatalf("期望读回 2 条，实际 %d", len(recs))
 	}
 	// Recent 按时间倒序：最新（失败那条）在前
-	if recs[0].TraceID != "t_err" || recs[0].Error == "" {
+	if recs[0].TraceID != "t_err" || recs[0].Outcome != "error" {
 		t.Fatalf("最新一条应为失败的 t_err: %+v", recs[0])
 	}
 	if recs[0].OK {
@@ -83,9 +83,9 @@ func TestRecorderWriteAndRecent(t *testing.T) {
 	if len(got.Tools) != 1 || got.Tools[0].ResultBytes != 3210 || got.Tools[0].CacheHit == nil || !*got.Tools[0].CacheHit {
 		t.Fatalf("工具调用记录异常: %+v", got.Tools)
 	}
-	// 失败 trace 的工具失败原因应落 Error 字段
-	if recs[0].Tools[0].Error != "upstream timeout" {
-		t.Fatalf("失败工具的 Error 字段异常: %+v", recs[0].Tools[0])
+	// 默认只记录结果状态，不能泄露原始工具错误或参数。
+	if recs[0].Tools[0].Error != "" || recs[0].Tools[0].Args != "" || recs[0].Tools[0].OK {
+		t.Fatalf("失败工具的脱敏状态异常: %+v", recs[0].Tools[0])
 	}
 	if got.CacheHits != 1 || got.CacheMisses != 1 {
 		t.Fatalf("缓存计数异常: hits=%d misses=%d", got.CacheHits, got.CacheMisses)
@@ -108,6 +108,43 @@ func TestRecorderWriteAndRecent(t *testing.T) {
 	_ = f.Close()
 	if got := r.Recent(10); len(got) != 2 {
 		t.Fatalf("非法 JSON 行应被跳过，期望 2 条，实际 %d", len(got))
+	}
+}
+
+func TestDetailScrubsLegacyAndWindowNotLimitedToRecent(t *testing.T) {
+	t.Setenv("TRACE_CAPTURE_TEXT", "1")
+	rec := NewRecorder(t.TempDir(), 7)
+	t.Cleanup(rec.Close)
+	now := time.Now()
+	const id, input = "t_1234567890abcdef", "11111111111111111111111111111111"
+	for i := 0; i < 245; i++ {
+		rec.Write(&Record{TraceID: "t_other", Time: now.Add(-40 * time.Minute).Format(time.RFC3339), Source: "text", ClientVersion: "0.1.10", TotalMS: 70, OK: true})
+	}
+	rec.Write(&Record{TraceID: id, Time: now.Add(-3 * time.Minute).Format(time.RFC3339), Source: "voice", ClientVersion: "0.1.10",
+		InputID: input, FirstTokenSeen: true, Outcome: "queue_cancelled", TotalMS: 300,
+		Query: "我的令牌：secret123", Dialogue: []DialogueLine{{Role: "input", Text: "请检查 test@example.com"}},
+		Tools: []ToolCall{{Name: "tool", Args: "secret123"}}, Error: "private failure"})
+	rec.Write(&Record{TraceID: "t_expired", Time: now.Add(-3 * time.Hour).Format(time.RFC3339), Source: "voice", TotalMS: 9000})
+	client := ClientTimings{InputID: input, Outcome: "cancelled", Millis: map[string]int64{"ptt_release": 1000, "asr_ready": 2450, "request": 2451, "first_render": 2680}}
+	if err := rec.SaveClient(id, client); err != nil {
+		t.Fatal(err)
+	}
+	client.Millis = map[string]int64{"request": 9}
+	if err := rec.SaveClient(id, client); err != nil {
+		t.Fatal(err)
+	}
+	rec.SaveRating(id, -1)
+	detail, ok, err := rec.Detail(context.Background(), id)
+	if err != nil || !ok || detail.Client == nil || detail.Client.Millis["request"] != 2451 ||
+		detail.Rating != -1 || strings.Contains(detail.Query, "secret123") || strings.Contains(detail.Dialogue[0].Text, "@") ||
+		detail.Tools[0].Args != "" || detail.Error != "" {
+		t.Fatalf("detail=%+v ok=%v err=%v", detail, ok, err)
+	}
+	groups, err := rec.Window(context.Background(), now.Add(-time.Hour), now)
+	if err != nil || len(groups) != 2 || groups[0].Count != 245 || groups[0].P95MS != 100 ||
+		groups[1].Count != 1 || groups[1].Cancelled != 1 || *groups[1].P95FirstMS != 0 ||
+		*groups[1].P95ASRMS != 1500 || *groups[1].P95ClientFirstMS != 300 {
+		t.Fatalf("groups=%+v err=%v", groups, err)
 	}
 }
 

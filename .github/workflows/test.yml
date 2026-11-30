@@ -23,13 +23,15 @@ jobs:
           node-version: '24'
       - run: go test ./...
         working-directory: server
+      - run: node --check web/dist/trace-ui.js
+        working-directory: server
       - name: Run Go race checks
         working-directory: server
         shell: bash
         run: |
           set -o pipefail
           results="$RUNNER_TEMP/go-race.jsonl"
-          if go test -race -json ./internal/ai ./internal/server ./internal/data/deltaapi ./internal/openaicompat ./internal/knowledge 2>&1 | tee "$results"; then
+          if go test -race -json ./internal/ai ./internal/server ./internal/data/deltaapi ./internal/openaicompat ./internal/knowledge ./internal/trace 2>&1 | tee "$results"; then
             exit 0
           fi
           node --input-type=module - "$results" <<'EOF'

@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"yhagent-server/internal/trace"
 )
 
 func TestRerankBreaker(t *testing.T) {
@@ -87,10 +89,19 @@ func TestBM25FallbackOnEmbedFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	tool := NewSearchTool(store, failEmbedder{}, nil)
-	out, err := tool.Execute(context.Background(), mustMarshal(t, map[string]any{
+	rec := trace.NewRecorder(t.TempDir(), 7)
+	t.Cleanup(rec.Close)
+	span := rec.Start("", "sample", 0, time.Now())
+	ctx := trace.WithSpan(context.Background(), span)
+	out, err := tool.Execute(ctx, mustMarshal(t, map[string]any{
 		"query": "旅馆钥匙",
 		"top_k": 3,
 	}))
+	span.End("")
+	d, ok, detailErr := rec.Detail(ctx, span.ID())
+	if detailErr != nil || !ok || len(d.Retrieval) != 1 || d.Retrieval[0].Mode != "bm25" || d.Retrieval[0].Embedding != "upstream_error" || len(d.Retrieval[0].Matches) == 0 {
+		t.Fatalf("fallback did not reach trace: %+v, %v", d.Retrieval, detailErr)
+	}
 	if err != nil {
 		t.Fatalf("向量化失败时检索不应报错: %v", err)
 	}

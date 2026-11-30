@@ -11,7 +11,7 @@ let screenCount = 0;
 let answerFrames = 0;
 let invokeCancel;
 const connect = () => connectDesktopYHagent({
-  url, token, getSession: () => session, saveSession: id => { session = id; },
+  url, token, clientVersion: '0.1.10', getSession: () => session, saveSession: id => { session = id; },
   allowScreen: () => true, allowMotion: () => true,
 }, (endpoint, options) => {
   const body = JSON.parse(options.body);
@@ -25,7 +25,10 @@ let finish;
 const publish = ({ messages, active }) => {
   const reply = messages.at(-1);
   if (!reply) return;
-  if (active && reply.text) answerFrames++;
+  if (active && reply.text) {
+    answerFrames++;
+    runtime.markRendered(reply.id);
+  }
   if (!active && finish) {
     const resolve = finish;
     finish = undefined;
@@ -92,6 +95,29 @@ const otherSession = (await other.json()).session_id;
 assert.match(await replay(first.traceId, 0, otherSession), /不属于当前会话/);
 await assert.rejects(desktopAction({ url, token }, 'feedback', { session_id: otherSession, trace_id: first.traceId, rating: 1 }), /404/);
 await desktopAction({ url, token }, 'feedback', { session_id: session, trace_id: first.traceId, rating: 1, answer: '伪造' });
+const headers = { Authorization: `Bearer ${token}`, 'X-Admin-Token': 'test-admin' };
+const readTrace = async id => {
+  const response = await fetch(`${url}/v1/traces/${id}`, { headers });
+  assert.equal(response.status, 200);
+  return response.json();
+};
+for (let attempt = 0; attempt < 20; attempt++) {
+  const detail = await readTrace(first.traceId);
+  assert.equal(detail.rating, 1);
+  assert.equal(detail.source, 'text');
+  assert.equal(detail.client_version, '0.1.10');
+  assert.equal(detail.llm[0].cached_tokens, 4);
+  assert.ok(detail.stages.some(stage => stage.name === 'session_lock'));
+  assert.ok(detail.retrieval[0].matches.length);
+  assert.equal(detail.dialogue, undefined);
+  if (detail.client) {
+    assert.equal(detail.client.input_id, detail.input_id);
+    assert.ok(detail.client.ms.first_render >= detail.client.ms.request);
+    break;
+  }
+  assert.ok(attempt < 19, 'client timing report was not linked');
+  await new Promise(resolve => setTimeout(resolve, 20));
+}
 
 const comparison = await desktopAction({ url, token }, 'loadout', {
   session_id: session, constraints: { minimum: 180000, cash_budget: 40000, owned: ['护甲甲'], locked: [{ type: '武器', name: '武器乙' }] },

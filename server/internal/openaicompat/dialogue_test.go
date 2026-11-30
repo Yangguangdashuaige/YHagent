@@ -30,6 +30,7 @@ func TestTurnInputFindsDanmakuInsteadOfBatchNotice(t *testing.T) {
 }
 
 func TestDailyKeyPricesAreDeliveredWhenModelOnlySummarizes(t *testing.T) {
+	t.Setenv("TRACE_CAPTURE_TEXT", "1")
 	reg := ai.NewRegistry()
 	reg.Register(ai.NewFunctionTool("delta_keys_day_price", "fixture", nil, nil, func(context.Context, json.RawMessage) (any, error) {
 		return deltaapi.DailyKeyPrices{Map: "航天基地", Cards: []deltaapi.DailyKeyPrice{

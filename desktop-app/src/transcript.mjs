@@ -1,3 +1,5 @@
+import { TurnTiming } from './telemetry.mjs';
+
 export class VoiceTranscript {
   #recognize;
   #notify;
@@ -20,7 +22,7 @@ export class VoiceTranscript {
 
   begin(source) {
     const id = ++this.#id;
-    this.#active = { id, source, phase: 'listening', text: '', started: performance.now(), stages: new Set() };
+    this.#active = { id, source, phase: 'listening', text: '', started: performance.now(), stages: new Set(), timing: new TurnTiming() };
     this.#notify();
     return id;
   }
@@ -29,6 +31,8 @@ export class VoiceTranscript {
     const session = this.#active;
     if (!session || session.id !== id || session.stages.has(stage)) return false;
     session.stages.add(stage);
+    const timingStage = { microphone: 'mic_ready', sample: 'first_audio', preview: 'asr_preview', release: 'ptt_release', ready: 'asr_ready' }[stage];
+    if (timingStage) session.timing.mark(timingStage);
     this.#report(stage, Math.round(performance.now() - session.started));
     return true;
   }
@@ -64,6 +68,7 @@ export class VoiceTranscript {
   async finish(id, samples) {
     const session = this.#active;
     if (!session || session.id !== id || session.phase !== 'listening') return null;
+    session.timing.mark('ptt_release');
     session.phase = 'recognizing';
     this.#notify();
     if (this.#job) await this.#job.catch(() => {});
@@ -74,6 +79,10 @@ export class VoiceTranscript {
     this.stage(id, 'ready');
     this.#notify();
     return { text, source: session.source };
+  }
+
+  timing(id) {
+    return this.#active?.id === id ? this.#active.timing : undefined;
   }
 
   #decode(samples) {

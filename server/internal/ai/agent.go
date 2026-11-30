@@ -248,7 +248,17 @@ func (a *Agent) ChatWithSessionMulti(ctx context.Context, sessionID, userText st
 		sessionID = defaultSessionID
 	}
 	// 请求级 trace：记录 LLM 轮次/usage、工具耗时、缓存命中、总延迟（Recorder 未启用时 span 为 nil，全 no-op）
-	span := trace.Start(sessionID, userText, len(images))
+	span := trace.FromContext(ctx)
+	if span == nil {
+		span = trace.Start(sessionID, userText, len(images))
+		defer func() {
+			if retErr != nil {
+				span.End(retErr.Error())
+			} else {
+				span.End("")
+			}
+		}()
+	}
 	span.NoteMode("reactive") // 默认反应式；调 plan_and_execute 后升级为 plan
 	ctx = trace.WithSpan(ctx, span)
 	// turn_id 复用 trace_id：事件日志 / trace / WAL 三者可按同一 ID 关联；
@@ -260,23 +270,19 @@ func (a *Agent) ChatWithSessionMulti(ctx context.Context, sessionID, userText st
 	// 把本轮标识推给前端（SSE event: trace）：反馈接口带此 ID 关联 trace 观测；
 	// 前端断线续传也凭此 ID 回放 WAL（不重发上游、不重复耗 token）。
 	emitProgress(ctx, ProgressEvent{Kind: ProgressTrace, TraceID: turnID})
-	defer func() {
-		if retErr != nil {
-			span.End(retErr.Error())
-		} else {
-			span.End("")
-		}
-	}()
 	// 长期记忆：登录用户（UID 来自账号令牌）的会话创建时注入画像块；匿名请求原样
 	uid := UIDFromContext(ctx)
 	desktop, native := ctx.Value(desktopKey{}).(DesktopControls)
 	session := a.sessions.GetOrCreate(sessionID, a.systemPrompt)
 	// 整轮互斥：同一会话的并发请求直接拒绝（SSE 错误事件推给前端），
 	// 杜绝两个请求交错追加历史导致 tool_calls/tool 消息配对错乱（API 400）。
+	lockStarted := time.Now()
 	if !session.beginTurn(ctx, native) {
+		span.Stage("session_lock", lockStarted, "not_acquired")
 		log.Printf("[agent] 会话 %s 忙，拒绝并发提问: %s", sessionID, previewArgs(userText))
 		return ErrSessionBusy
 	}
+	span.Stage("session_lock", lockStarted, "ok")
 	defer session.endTurn()
 	// 整轮结束落盘（defer LIFO：先 persist 再放轮锁）。轮内 append/压缩/中断收尾
 	// 由这一份最终快照统一覆盖；失败仅记日志，不影响已完成的回答。
@@ -286,9 +292,7 @@ func (a *Agent) ChatWithSessionMulti(ctx context.Context, sessionID, userText st
 	// 拿到轮锁后才开 WAL / 记开始事件（忙拒不留残 WAL、不发伪事件）
 	turnStart := time.Now()
 	wal := DefaultTurnStore.Open(turnID, sessionID, userText)
-	eventlog.EmitWith(eventlog.LevelInfo, eventlog.EvtAgentTurnBegin, turnID, sessionID, map[string]any{
-		"query": queryPreview(userText),
-	})
+	eventlog.EmitWith(eventlog.LevelInfo, eventlog.EvtAgentTurnBegin, turnID, sessionID, nil)
 	defer func() {
 		eventlog.EmitWith(eventlog.LevelInfo, eventlog.EvtAgentTurnEnd, turnID, sessionID, map[string]any{
 			"ok": retErr == nil,
@@ -404,7 +408,29 @@ func (a *Agent) ChatWithSessionMulti(ctx context.Context, sessionID, userText st
 		totalPrompt += int64(usage.PromptTokens)
 		totalCompletion += int64(usage.CompletionTokens)
 		totalTokens += max(int64(usage.TotalTokens), int64(usage.PromptTokens)+int64(usage.CompletionTokens))
+		if span != nil {
+			var cached *int32
+			// This SDK has a scalar cache field. Missing and zero are indistinguishable.
+			if count := usage.PromptTokensDetails.CachedTokens; count > 0 {
+				cached = &count
+			}
+			history, tool := estimateTraceContext(messages)
+			span.LLMRoundDetail(time.Since(llmStart).Milliseconds(), usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens, reasoningChars, cached, history, tool)
+		}
 		if err != nil {
+			switch {
+			case errors.Is(err, context.Canceled):
+				span.Outcome("cancelled")
+			case errors.Is(err, context.DeadlineExceeded):
+				span.Outcome("upstream_timeout")
+			default:
+				var timeout interface{ Timeout() bool }
+				if errors.As(err, &timeout) && timeout.Timeout() {
+					span.Outcome("upstream_timeout")
+				} else {
+					span.Outcome("upstream_error")
+				}
+			}
 			// 区分客户端断连（ctx 取消）与上游真实失败：前者是用户侧行为（info），
 			// 后者是服务异常（error + 告警计数）。两者都标记 WAL 中断并落盘当前快照，
 			// 保证重启/重连后能回放已生成的半截回答。
@@ -415,7 +441,7 @@ func (a *Agent) ChatWithSessionMulti(ctx context.Context, sessionID, userText st
 			if wal != nil {
 				wal.MarkInterrupted(reason)
 			}
-			eventlog.EmitWith(level, evt, turnID, sessionID, map[string]any{"error": err.Error()})
+			eventlog.EmitWith(level, evt, turnID, sessionID, nil)
 			// 豆包API超时/失败：不回滚历史——已落盘的消息序列是完整配对的
 			// （tool_calls 与 tool 结果成对追加），保留本轮问题与已完成的工具
 			// 结果，玩家追问时模型仍有上下文（整段回滚会导致"上一问了什么"
@@ -433,8 +459,6 @@ func (a *Agent) ChatWithSessionMulti(ctx context.Context, sessionID, userText st
 			log.Printf("[agent] 豆包API调用失败: %v", err)
 			return friendlyUpstreamError(err)
 		}
-		span.LLMRound(time.Since(llmStart).Milliseconds(),
-			usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens, reasoningChars)
 
 		// 没有工具调用 = 模型已给出最终回答，落盘历史后结束
 		if len(pendingCalls) == 0 {
@@ -523,6 +547,7 @@ func (a *Agent) ChatWithSessionMulti(ctx context.Context, sessionID, userText st
 
 	// 达到工具轮数上限仍未收敛：给出友好兜底，并保持对话历史结构完整
 	tip := "这轮还没查全。现有资料不足以确认，缩小一下范围，我接着帮你查。"
+	span.Outcome("tool_round_limit")
 	if onChunk != nil {
 		onChunk(tip)
 	}
@@ -536,6 +561,30 @@ func (a *Agent) ChatWithSessionMulti(ctx context.Context, sessionID, userText st
 	session.persist()
 	log.Printf("[agent] 会话 %s 达到最大工具轮数 %d，已兜底结束", sessionID, maxToolRounds)
 	return nil
+}
+
+func estimateTraceContext(messages []chat.ChatCompletionRequestMessage) (history, tools int) {
+	// Exclude system prompt and the latest user message. Tool output remains separate.
+	seenUser := false
+	for i := len(messages) - 1; i >= 0; i-- {
+		m := messages[i]
+		role, _, _ := messageText(m)
+		switch role {
+		case "tool":
+			tools += estimateMessageTokens(m)
+		case "system":
+			continue
+		case "user":
+			if !seenUser {
+				seenUser = true
+				continue
+			}
+			fallthrough
+		default:
+			history += estimateMessageTokens(m)
+		}
+	}
+	return
 }
 
 // requestMessages 组装本轮发给模型的消息：把 few-shot 案例块并入快照首条
@@ -563,7 +612,7 @@ func (a *Agent) executeToolSafe(parent context.Context, round int, call chat.Cha
 	span := trace.FromContext(parent)
 	start := time.Now()
 	ok := true
-	errMsg := ""
+	outcome := "ok"
 	emitToolEvent(parent, ToolEvent{
 		Name: call.Function.Name, Phase: "start",
 		Round: round, Args: toolArgsSummary(call.Function.Arguments),
@@ -573,10 +622,9 @@ func (a *Agent) executeToolSafe(parent context.Context, round int, call chat.Cha
 			log.Printf("[agent] 工具 %s 执行panic: %v", call.Function.Name, r)
 			resultJSON = toolErrorJSON("工具内部异常，请换个问法或稍后再试")
 			ok = false
-			errMsg = fmt.Sprintf("panic: %v", r)
+			outcome = "panic"
 		}
-		span.ToolCall(round, call.Function.Name, call.Function.Arguments,
-			time.Since(start).Milliseconds(), len(resultJSON), ok, errMsg)
+		span.ToolResult(round, call.Function.Name, time.Since(start).Milliseconds(), len(resultJSON), outcome)
 		emitToolEvent(parent, ToolEvent{
 			Name: call.Function.Name, Phase: "end",
 			Round: round,
@@ -588,7 +636,7 @@ func (a *Agent) executeToolSafe(parent context.Context, round int, call chat.Cha
 	if !ok2 {
 		log.Printf("[agent] 模型调用了未注册工具: %s", call.Function.Name)
 		ok = false
-		errMsg = "未注册工具"
+		outcome = "unknown_tool"
 		return toolErrorJSON(fmt.Sprintf("工具 %s 不存在，请从可用工具列表中选择", call.Function.Name))
 	}
 
@@ -607,7 +655,13 @@ func (a *Agent) executeToolSafe(parent context.Context, round int, call chat.Cha
 	if err != nil {
 		log.Printf("[agent] 工具 %s 执行失败 耗时=%dms: %v", call.Function.Name, cost.Milliseconds(), err)
 		ok = false
-		errMsg = err.Error()
+		outcome = "error"
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			outcome = "timeout"
+		}
+		if errors.Is(parent.Err(), context.Canceled) {
+			outcome = "cancelled"
+		}
 		return toolErrorJSON(friendlyToolError(err))
 	}
 
@@ -615,14 +669,14 @@ func (a *Agent) executeToolSafe(parent context.Context, round int, call chat.Cha
 	if err != nil {
 		log.Printf("[agent] 工具 %s 结果序列化失败: %v", call.Function.Name, err)
 		ok = false
-		errMsg = "结果序列化失败"
+		outcome = "encode_error"
 		return toolErrorJSON("工具返回数据格式异常，请稍后再试")
 	}
 	log.Printf("[agent] 工具 %s 执行成功 耗时=%dms 返回=%d字节", call.Function.Name, cost.Milliseconds(), len(payload))
 	if len(payload) > maxToolResultBytes {
 		log.Printf("[agent] 工具 %s 返回过大(%d字节)，已截断降级", call.Function.Name, len(payload))
 		ok = false
-		errMsg = "返回超限截断"
+		outcome = "result_too_large"
 		return toolErrorJSON("工具返回数据量过大，请增加筛选条件（如名称、分类、分页）缩小范围后重试")
 	}
 	return string(payload)

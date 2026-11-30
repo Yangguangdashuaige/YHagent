@@ -1,5 +1,6 @@
 import { projectReply, replyIncludesSummary } from './reply.mjs';
 import { petPositionCommand } from './pet-station.mjs';
+import { TurnTiming } from './telemetry.mjs';
 
 const MAX_MESSAGES = 60;
 const MAX_EVENTS = 40;
@@ -21,6 +22,7 @@ export class PetRuntime {
   #messages = [];
   #events = [];
   #history = [];
+  #timings = new Map();
 
   constructor(adapter, notify, saved = {}, options = {}) {
     this.#adapter = adapter;
@@ -77,13 +79,17 @@ export class PetRuntime {
     this.#emit();
   }
 
-  submit(value, image, { spoken = false } = {}) {
+  submit(value, image, { spoken = false, timing } = {}) {
     const input = typeof value === 'string' ? value.trim().slice(0, 4000) : '';
     const text = input || (image ? '请识别这张截图。' : '');
     if (!text) return;
     this.cancel();
     for (const message of this.#messages) delete message.options;
-    this.#start(text, 'user', { image, spoken });
+    this.#start(text, 'user', { image, spoken, timing });
+  }
+
+  markRendered(id) {
+    if (Number.isSafeInteger(id)) this.#timings.get(id)?.mark('first_render');
   }
 
   touch(kind = 'tap') {
@@ -179,11 +185,13 @@ export class PetRuntime {
     this.cancel();
   }
 
-  #start(text, source, { interactions, image, spoken = false }) {
+  #start(text, source, { interactions, image, spoken = false, timing = new TurnTiming() }) {
     const id = ++this.#sequence;
     const input = source === 'touch' ? describeTouches(interactions) : (image ? text + '［已附截图］' : text);
     const reply = { id, role: 'assistant', text: '', status: 'running' };
-    const turn = { id, source, reply, controller: new AbortController(), receipts: new Map(), presented: false, raw: '', screenUsed: false };
+    const turn = { id, source, reply, timing, controller: new AbortController(), receipts: new Map(), presented: false, raw: '', screenUsed: false };
+    this.#timings.set(id, timing);
+    if (this.#timings.size > MAX_MESSAGES) this.#timings.delete(this.#timings.keys().next().value);
     const touchContext = describeTouches(this.#drainTouches());
     const context = [
       ...(touchContext ? [`本轮前的互动：${touchContext}。`] : []),
@@ -207,6 +215,7 @@ export class PetRuntime {
         image,
         source,
         spoken,
+        timing: turn.timing,
         interactions,
         history: this.#history.slice(),
         context,

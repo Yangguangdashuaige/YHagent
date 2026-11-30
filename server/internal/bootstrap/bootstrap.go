@@ -105,11 +105,13 @@ func AssembleTools(reg *ai.Registry, aiClient *ai.SeedClient, kbPath, gunpartsPa
 			log.Printf("[tools] 知识库检索重排已启用：%s", reranker.Name())
 		}
 		var queryEmbedder knowledge.Embedder = aiClient
+		embeddingStatus := "disabled"
 		if kbStore.Dimension <= 0 || kbStore.Model != config.AppConfig.DoubaoEmbeddingModel || kbStore.EmbedVer != knowledge.EmbedInputVersion {
 			queryEmbedder = nil
+			embeddingStatus = "index_incompatible"
 			log.Printf("[tools] 知识索引模型或格式与当前配置不一致，已启用 BM25 降级")
 		}
-		knowledge.RegisterTool(reg, extraStore, queryEmbedder, reranker)
+		knowledge.RegisterWithEmbeddingStatus(reg, extraStore, queryEmbedder, reranker, embeddingStatus)
 		out.ExtraStore = extraStore
 		out.KBLoaded = true
 		out.KBWritable = queryEmbedder != nil && extraStore.CanIngest()

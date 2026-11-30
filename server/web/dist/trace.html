@@ -127,6 +127,20 @@
 
     /* trace_id 联动高亮：在两个页签里同 trace_id 的行同时高亮 */
     [data-trace-id].linked { outline: 1px solid rgba(255,210,90,0.7); background: rgba(255,210,90,0.07) !important; }
+    .trace-detail { padding: 14px; margin-top: 14px; background: rgba(20,24,34,0.85); border-radius: 10px; overflow-x: auto; }
+    .trace-detail:empty { display: none; }
+    .trace-detail section { margin-top: 14px; }
+    .trace-detail h2, .trace-detail h3 { font-size: 14px; margin-bottom: 7px; }
+    .trace-detail pre { max-height: 18rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .trace-detail .detail-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+    .trace-detail input { margin: 5px 0; width: min(95%, 40rem); }
+    .timeline-track { width: 8rem; background: #263044; display: flex; height: 6px; }
+    .timeline-bar { height: 6px; background: #7da4ff; }
+    .trace-list tr { cursor: pointer; }
+    .trace-list tr:hover { background: #222d44; }
+    .link { color: #a8c4ff; }
+    .scroll { overflow-x: auto; }
+    #stats { display: block; }
   </style>
 </head>
 <body>
@@ -134,7 +148,8 @@
     <header>
       <h1>📊 调用观测 <span class="web-tag">trace</span></h1>
       <div class="spacer"></div>
-      <input id="adminToken" type="password" placeholder="管理员口令"
+      <input id="accessToken" type="password" placeholder="管理员账号访问令牌 / 访问码" autocomplete="off" />
+      <input id="adminToken" type="password" placeholder="旧管理员口令（可选）"
              autocomplete="new-password" />
       <select id="limit">
         <option value="50">最近 50 条</option>
@@ -149,11 +164,18 @@
     </div>
     <div id="traceView">
     <div class="filters hidden" id="filters">
-      <input id="kw" type="text" placeholder="筛选：问题关键词 / 会话ID" />
+      <input id="kw" type="text" placeholder="筛选：Trace ID / 客户端输入 ID / 版本" />
+      <select id="hours" aria-label="服务端统计窗口">
+        <option value="1">最近 1 小时</option>
+        <option value="24" selected>最近 24 小时</option>
+        <option value="72">最近 3 天</option>
+        <option value="168">最近 7 天</option>
+      </select>
       <select id="fStatus">
         <option value="all">全部状态</option>
         <option value="ok">仅成功</option>
         <option value="fail">仅失败</option>
+        <option value="down">仅点踩</option>
       </select>
       <select id="fMode">
         <option value="all">全部模式</option>
@@ -163,12 +185,13 @@
       <span class="hint" id="filterCount"></span>
     </div>
     <div id="loginHint" class="hint hidden">
-      未检测到访问码：请先在 <a href="/" style="color:#7da4ff">主页</a> 登录后再打开本页。
+      输入管理员账号访问令牌即可查看。旧访问码需同时输入管理员口令，本页不会保存输入的凭据。
     </div>
     <div id="error" class="error"></div>
 
     <div id="stats" class="stats hidden"></div>
-    <div id="list" class="trace-list"><div class="empty">输入管理员口令后点击刷新</div></div>
+    <div id="detail" class="trace-detail" aria-live="polite"></div>
+    <div id="list" class="trace-list scroll"><div class="empty">输入访问令牌后点击刷新</div></div>
     </div><!-- /traceView -->
 
     <div id="eventsView" class="hidden">
@@ -181,404 +204,6 @@
     </div>
   </div>
 
-  <script>
-    // 调用观测页：读 GET /v1/traces（需 访问码 Bearer + X-Admin-Token 双鉴权）。
-    // 访问码复用主页登录的 localStorage(yh_token)；管理员口令沿用入库流程的
-    // localStorage(yh_admin_token)，避免重复输入。
-    const TOKEN_KEY = "yh_token";
-    const ADMIN_TOKEN_KEY = "yh_admin_token";
-
-    const $ = (id) => document.getElementById(id);
-
-    function escapeHtml(s) {
-      return String(s == null ? "" : s)
-        .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-    }
-
-    function fmtMS(ms) {
-      if (ms == null) return "-";
-      return ms >= 1000 ? (ms / 1000).toFixed(1) + "s" : ms + "ms";
-    }
-
-    function init() {
-      if (!localStorage.getItem(TOKEN_KEY)) {
-        $("loginHint").classList.remove("hidden");
-      }
-      const savedAdmin = localStorage.getItem(ADMIN_TOKEN_KEY);
-      if (savedAdmin) $("adminToken").value = savedAdmin;
-
-      // 刷新：两个页签一起拉新（鉴权共用，互不阻塞）
-      const refreshAll = () => { load(); loadEvents(); };
-      $("refreshBtn").addEventListener("click", refreshAll);
-      $("adminToken").addEventListener("keydown", (e) => {
-        if (e.key === "Enter") refreshAll();
-      });
-      // 页签切换：trace 看单次请求性能，events 看跨请求生命周期 / 异常 / 告警
-      $("tabTrace").addEventListener("click", () => switchTab("trace"));
-      $("tabEvents").addEventListener("click", () => switchTab("events"));
-      // 筛选条件变化即时生效（不重新拉数据，本地过滤）
-      $("kw").addEventListener("input", applyFilters);
-      $("fStatus").addEventListener("change", applyFilters);
-      $("fMode").addEventListener("change", applyFilters);
-      $("evKw").addEventListener("input", renderEvents);
-      if (savedAdmin) load();
-    }
-
-    let allTraces = [];
-
-    function applyFilters() {
-      const kw = $("kw").value.trim().toLowerCase();
-      const st = $("fStatus").value;
-      const md = $("fMode").value;
-      const filtered = allTraces.filter((t) => {
-        if (st === "ok" && !t.ok) return false;
-        if (st === "fail" && t.ok) return false;
-        if (md === "plan" && t.mode !== "plan") return false;
-        if (md === "react" && t.mode === "plan") return false;
-        if (kw) {
-          const hay = [t.query, t.session_id, t.trace_id, t.answer_text, ...(t.dialogue || []).map(line => line.text)].join(" ").toLowerCase();
-          if (!hay.includes(kw)) return false;
-        }
-        return true;
-      });
-      $("filterCount").textContent = filtered.length + " / " + allTraces.length + " 条";
-      render(filtered);
-    }
-
-    async function load() {
-      const err = $("error");
-      err.textContent = "";
-      const token = localStorage.getItem(TOKEN_KEY) || "";
-      const admin = $("adminToken").value.trim();
-      if (!token) { err.textContent = "缺少访问码，请先从主页登录"; return; }
-      if (!admin) { err.textContent = "请输入管理员口令"; return; }
-
-      try {
-        const resp = await fetch("/v1/traces?limit=" + encodeURIComponent($("limit").value), {
-          headers: {
-            Authorization: "Bearer " + token,
-            "X-Admin-Token": admin,
-          },
-        });
-        if (resp.status === 401) {
-          err.textContent = "访问码无效，请回主页重新登录";
-          return;
-        }
-        if (resp.status === 403) {
-          err.textContent = "管理员口令错误";
-          localStorage.removeItem(ADMIN_TOKEN_KEY);
-          return;
-        }
-        if (resp.status === 503) {
-          err.textContent = "trace 查看功能未开启（服务端需配置 ADMIN_TOKEN）";
-          return;
-        }
-        if (!resp.ok) {
-          err.textContent = "加载失败：HTTP " + resp.status;
-          return;
-        }
-        localStorage.setItem(ADMIN_TOKEN_KEY, admin); // 口令正确才缓存
-        const data = await resp.json();
-        allTraces = data.traces || [];
-        $("filters").classList.remove("hidden");
-        applyFilters();
-      } catch (e) {
-        err.textContent = "网络异常：" + e.message;
-      }
-    }
-
-    function render(traces) {
-      renderStats(traces);
-
-      const list = $("list");
-      list.innerHTML = "";
-      if (!traces.length) {
-        list.innerHTML = '<div class="empty">暂无 trace 记录（服务刚启动或还没有提问）</div>';
-        return;
-      }
-      traces.forEach((t) => list.appendChild(renderTrace(t)));
-      applyLinked();
-    }
-
-    function renderStats(traces) {
-      const el = $("stats");
-      if (!traces.length) { el.classList.add("hidden"); return; }
-      el.classList.remove("hidden");
-
-      const okCount = traces.filter((t) => t.ok).length;
-      const fails = traces.length - okCount;
-      const durs = traces.map((t) => t.total_ms || 0).sort((a, b) => a - b);
-      const ttfts = traces.filter((t) => t.first_tok_ms > 0).map((t) => t.first_tok_ms).sort((a, b) => a - b);
-      const avg = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : 0);
-      const pct = (a, p) => a.length ? a[Math.min(a.length - 1, Math.ceil(p * a.length) - 1)] : 0;
-
-      const tokens = traces.reduce(
-        (s, t) => s + (t.llm || []).reduce((x, r) => x + (r.total_tokens || 0), 0), 0
-      );
-      const hits = traces.reduce((s, t) => s + (t.cache_hits || 0), 0);
-      const misses = traces.reduce((s, t) => s + (t.cache_misses || 0), 0);
-      const hitRate = hits + misses > 0 ? Math.round((hits / (hits + misses)) * 100) + "%" : "-";
-      const planN = traces.filter((t) => t.mode === "plan").length;
-      const thinkN = traces.filter((t) => (t.llm || []).some((r) => r.reasoning_chars > 0)).length;
-      const toolTotal = traces.reduce((s, t) => s + (t.tools || []).length, 0);
-      const toolFails = traces.reduce((s, t) => s + (t.tools || []).filter((c) => !c.ok).length, 0);
-
-      const items = [
-        ["样本", traces.length + " 条"],
-        ["成功率", Math.round((okCount / traces.length) * 100) + "%"],
-        ["失败", fails + " 条"],
-        ["平均耗时", fmtMS(avg(durs))],
-        ["P95 耗时", fmtMS(pct(durs, 0.95))],
-        ["平均首字", ttfts.length ? fmtMS(avg(ttfts)) : "-"],
-        ["P95 首字", ttfts.length ? fmtMS(pct(ttfts, 0.95)) : "-"],
-        ["平均轮次", (traces.reduce((s, t) => s + (t.llm_rounds || 0), 0) / traces.length).toFixed(1)],
-        ["LLM tokens", tokens.toLocaleString()],
-        ["规划式", planN + " (" + Math.round((planN / traces.length) * 100) + "%)"],
-        ["思考模型", thinkN + " (" + Math.round((thinkN / traces.length) * 100) + "%)"],
-        ["工具调用", toolTotal + " 次 / 失败 " + toolFails],
-        ["三角洲缓存命中", hitRate + " <small>(" + hits + "/" + (hits + misses) + ")</small>"],
-      ];
-      el.innerHTML = items
-        .map(([k, v]) => '<div class="stat"><div class="k">' + k + '</div><div class="v">' + v + "</div></div>")
-        .join("");
-    }
-
-    function renderTrace(t) {
-      const div = document.createElement("div");
-      div.className = "trace";
-      if (t.trace_id) div.dataset.traceId = t.trace_id;
-
-      const ts = (t.ts || "").replace("T", " ").replace(/Z$/, "").slice(5, 19);
-      const toolCount = (t.tools || []).length;
-      const chips = [];
-      chips.push('<span class="chip">总耗时 ' + fmtMS(t.total_ms) + "</span>");
-      if (t.first_tok_ms > 0) chips.push('<span class="chip">首字 ' + fmtMS(t.first_tok_ms) + "</span>");
-      chips.push('<span class="chip">LLM ' + (t.llm_rounds || 0) + " 轮</span>");
-      if (t.llm && t.llm.length) {
-        const tok = t.llm.reduce((s, r) => s + (r.total_tokens || 0), 0);
-        if (tok) chips.push('<span class="chip">' + tok.toLocaleString() + " tokens</span>");
-      }
-      if (t.mode === "plan") chips.push('<span class="chip plan">规划式</span>');
-      if (toolCount) chips.push('<span class="chip">工具 ' + toolCount + " 次</span>");
-      if (t.compact) {
-        chips.push('<span class="chip warn">压缩 ' + t.compact.messages + '条 ' +
-          (t.compact.before || 0).toLocaleString() + "→" + (t.compact.after || 0).toLocaleString() + " tok</span>");
-      }
-      if (t.cache_hits || t.cache_misses) {
-        chips.push('<span class="chip ok">缓存命中 ' + t.cache_hits + "/" + (t.cache_hits + t.cache_misses) + "</span>");
-      }
-      if (t.images) chips.push('<span class="chip warn">图 ' + t.images + " 张</span>");
-      if (!t.ok) chips.push('<span class="chip err">失败</span>');
-
-      const head = document.createElement("div");
-      head.className = "trace-head";
-      head.innerHTML =
-        '<span class="dot' + (t.ok ? "" : " bad") + '"></span>' +
-        '<span class="q"><span class="ts">' + escapeHtml(ts) + "</span>" + escapeHtml(t.query || "") + "</span>" +
-        '<span class="chips">' + chips.join("") + "</span>";
-      head.addEventListener("click", () => div.classList.toggle("open"));
-      div.appendChild(head);
-
-      const detail = document.createElement("div");
-      detail.className = "detail";
-
-      const meta = [];
-      if (t.trace_id) {
-        meta.push('trace_id: <span class="ref" data-jump-events="' + escapeHtml(t.trace_id) +
-          '" title="点击在事件流中查看该 trace 的关联事件">' + escapeHtml(t.trace_id) + "</span>");
-      } else {
-        meta.push("trace_id: -");
-      }
-      meta.push('会话: <span class="sess" data-sess="' + escapeHtml(t.session_id || "") + '" title="点击按此会话筛选">' +
-        escapeHtml((t.session_id || "").slice(0, 8)) + "…</span>");
-      meta.push("回答: " + (t.answer_chars || 0) + " 字");
-      if (t.continued_from) meta.push('续接 <span class="ref" data-jump-trace="' + escapeHtml(t.continued_from) + '">' + escapeHtml(t.continued_from) + '</span>');
-      if (t.error) meta.push('<span class="fail">错误: ' + escapeHtml(t.error) + "</span>");
-      detail.innerHTML = '<div class="meta">' + meta.join(" · ") + "</div>";
-
-      if (t.dialogue && t.dialogue.length) {
-        const labels = {input: "本次输入", assistant: "模型正文", pet: "桌宠气泡", details: "聊天明细"};
-        detail.innerHTML += t.dialogue.map(line =>
-          "<h3>" + escapeHtml(labels[line.role] || "对话内容") + "</h3><div class='answer-preview' style='white-space:pre-wrap'>" + escapeHtml(line.text) + "</div>"
-        ).join("");
-      } else if (t.answer_text) {
-        detail.innerHTML +=
-          "<h3>回答预览</h3><div class='answer-preview'>" + escapeHtml(t.answer_text) + "</div>";
-      }
-
-      if (t.llm && t.llm.length) {
-        const rows = t.llm
-          .map(
-            (r) =>
-              "<tr><td class='num'>" + r.round + "</td><td class='num'>" + fmtMS(r.ms) + "</td>" +
-              "<td class='num'>" + (r.prompt_tokens || "-") + "</td>" +
-              "<td class='num'>" + (r.completion_tokens || "-") + "</td>" +
-              "<td class='num'>" + (r.total_tokens || "-") + "</td>" +
-              "<td class='num'>" + (r.reasoning_chars ? r.reasoning_chars.toLocaleString() + " 字" : "-") + "</td></tr>"
-          )
-          .join("");
-        detail.innerHTML +=
-          "<h3>LLM 轮次</h3><table><tr><th>轮</th><th>耗时</th><th>输入</th><th>输出</th><th>合计 tokens</th><th>推理流</th></tr>" +
-          rows + "</table>";
-      }
-
-      if (t.tools && t.tools.length) {
-        const rows = t.tools
-          .map((c) => {
-            const cache = c.cache_hit == null ? "-" : c.cache_hit
-              ? '<span class="pass">命中</span>'
-              : '<span class="fail">未命中</span>';
-            return (
-              "<tr><td class='num'>" + (c.round > 0 ? c.round : "计划") + "</td><td>" + escapeHtml(c.name) + "</td>" +
-              "<td class='num'>" + fmtMS(c.ms) + "</td>" +
-              "<td class='num'>" + (c.result_bytes || 0).toLocaleString() + " B</td>" +
-              "<td>" + cache + "</td>" +
-              "<td>" + (c.ok ? '<span class="pass">成功</span>' : '<span class="fail">失败</span>') + "</td>" +
-              "<td><div class='args'>" + escapeHtml(c.args || "") + "</div></td>" +
-              "<td>" + (c.error ? '<span class="fail">' + escapeHtml(c.error) + "</span>" : "-") + "</td></tr>"
-            );
-          })
-          .join("");
-        detail.innerHTML +=
-          "<h3>工具调用</h3><table><tr><th>轮</th><th>工具</th><th>耗时</th><th>结果</th><th>缓存</th><th>状态</th><th>入参摘要</th><th>失败原因</th></tr>" +
-          rows + "</table>";
-      }
-
-      div.appendChild(detail);
-      // 会话 chip 点击 → 按该会话筛选（再点关键词输入框清除）
-      const sessChip = detail.querySelector(".sess");
-      if (sessChip) {
-        sessChip.addEventListener("click", (e) => {
-          e.stopPropagation();
-          $("kw").value = sessChip.dataset.sess || "";
-          applyFilters();
-        });
-      }
-      return div;
-    }
-
-    // ---------- 页签切换 + 事件流（events） + trace_id 联动 ----------
-    let allEvents = [];
-    let linkedTrace = ""; // 当前联动高亮的 trace_id（跨两个页签同时高亮）
-
-    function switchTab(name) {
-      const isTrace = name === "trace";
-      $("tabTrace").classList.toggle("active", isTrace);
-      $("tabEvents").classList.toggle("active", !isTrace);
-      $("traceView").classList.toggle("hidden", !isTrace);
-      $("eventsView").classList.toggle("hidden", isTrace);
-      // 首次切到事件流自动拉取（之后靠「刷新」更新）
-      if (!isTrace && !allEvents.length) loadEvents();
-      applyLinked(); // 切页后重新套用联动高亮
-    }
-
-    async function loadEvents() {
-      const err = $("evError");
-      err.textContent = "";
-      const token = localStorage.getItem(TOKEN_KEY) || "";
-      const admin = $("adminToken").value.trim();
-      if (!token) { err.textContent = "缺少访问码，请先从主页登录"; return; }
-      if (!admin) { err.textContent = "请输入管理员口令"; return; }
-      try {
-        const resp = await fetch("/v1/events?limit=" + encodeURIComponent($("limit").value), {
-          headers: { Authorization: "Bearer " + token, "X-Admin-Token": admin },
-        });
-        if (resp.status === 401) { err.textContent = "访问码无效，请回主页重新登录"; return; }
-        if (resp.status === 403) { err.textContent = "管理员口令错误"; return; }
-        if (resp.status === 503) { err.textContent = "事件日志未开启（服务端 EVENTLOG 未配置）"; return; }
-        if (!resp.ok) { err.textContent = "加载失败：HTTP " + resp.status; return; }
-        const data = await resp.json();
-        allEvents = data.events || [];
-        renderEvents();
-      } catch (e) {
-        err.textContent = "网络异常：" + e.message;
-      }
-    }
-
-    function renderEvents() {
-      const kw = $("evKw").value.trim().toLowerCase();
-      const list = $("evList");
-      const filtered = allEvents.filter((e) => {
-        if (!kw) return true;
-        let flds = "";
-        try { flds = e.fields ? JSON.stringify(e.fields) : ""; } catch (_) {}
-        const hay = ((e.event || "") + " " + (e.trace_id || "") + " " + (e.session_id || "") + " " + flds).toLowerCase();
-        return hay.includes(kw);
-      });
-      $("evCount").textContent = filtered.length + " / " + allEvents.length + " 条";
-      list.innerHTML = "";
-      if (!filtered.length) {
-        list.innerHTML = '<div class="empty">' +
-          (allEvents.length ? "没有匹配的事件" : "暂无事件记录（服务刚启动或事件日志未开启）") + "</div>";
-        applyLinked();
-        return;
-      }
-      filtered.forEach((e) => list.appendChild(renderEvent(e)));
-      applyLinked();
-    }
-
-    function renderEvent(e) {
-      const row = document.createElement("div");
-      row.className = "ev";
-      if (e.trace_id) row.dataset.traceId = e.trace_id;
-      const ts = (e.ts || "").replace("T", " ").replace(/Z$/, "").slice(5, 19);
-      let flds = "";
-      if (e.fields && Object.keys(e.fields).length) {
-        try { flds = JSON.stringify(e.fields); } catch (_) { flds = String(e.fields); }
-        if (flds.length > 240) flds = flds.slice(0, 240) + "…";
-      }
-      const refs = [];
-      if (e.trace_id) {
-        refs.push('<span class="ref" data-jump-trace="' + escapeHtml(e.trace_id) +
-          '" title="点击在调用链路中定位该 trace">' + escapeHtml(e.trace_id) + "</span>");
-      }
-      if (e.session_id) {
-        refs.push('<span style="color:#8b95ad">' + escapeHtml(e.session_id.slice(0, 8)) + "…</span>");
-      }
-      const lvl = e.level || "info";
-      row.innerHTML =
-        '<span class="lvl ' + escapeHtml(lvl) + '">' + escapeHtml(lvl).toUpperCase() + "</span>" +
-        '<div class="body"><span class="evt">' + escapeHtml(e.event || "") + "</span>" +
-        '<span class="ts">' + escapeHtml(ts) + "</span>" +
-        (refs.length ? ' <span style="margin-left:8px">' + refs.join(" ") + "</span>" : "") +
-        (flds ? '<div class="flds">' + escapeHtml(flds) + "</div>" : "") +
-        "</div>";
-      return row;
-    }
-
-    // trace_id 双向联动：trace 详情点 trace_id → 事件流筛选高亮；
-    // 事件行点 trace_id → 调用链路筛选高亮。
-    function jumpToEvents(traceId) {
-      $("evKw").value = traceId;
-      switchTab("events");
-      setLinked(traceId);
-    }
-    function jumpToTrace(traceId) {
-      $("kw").value = traceId;
-      applyFilters(); // 过滤出该 trace
-      switchTab("trace");
-      setLinked(traceId);
-    }
-    function setLinked(traceId) {
-      linkedTrace = traceId || "";
-      applyLinked();
-    }
-    function applyLinked() {
-      document.querySelectorAll("[data-trace-id]").forEach((el) => {
-        el.classList.toggle("linked", !!linkedTrace && el.dataset.traceId === linkedTrace);
-      });
-    }
-
-    // 事件委托：统一处理跨页签的 trace_id 跳转点击
-    document.addEventListener("click", (e) => {
-      const jev = e.target.closest("[data-jump-events]");
-      if (jev) { e.stopPropagation(); jumpToEvents(jev.dataset.jumpEvents); return; }
-      const jtr = e.target.closest("[data-jump-trace]");
-      if (jtr) { e.stopPropagation(); jumpToTrace(jtr.dataset.jumpTrace); }
-    });
-
-    init();
-  </script>
+  <script src="/trace-ui.js" defer></script>
 </body>
 </html>

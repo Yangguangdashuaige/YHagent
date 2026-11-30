@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"yhagent-server/internal/ai"
@@ -92,7 +93,7 @@ func TestHandleTraces(t *testing.T) {
 		t.Fatalf("双令牌正确应 200，实际 %d: %s", w.Code, w.Body.String())
 	}
 	var payload struct {
-		Traces []trace.Record `json:"traces"`
+		Traces []trace.Summary `json:"traces"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("响应解析失败: %v", err)
@@ -101,11 +102,23 @@ func TestHandleTraces(t *testing.T) {
 		t.Fatalf("期望 1 条 trace，实际 %d", len(payload.Traces))
 	}
 	got := payload.Traces[0]
-	if got.SessionID != "sess-1" || got.LLMRounds != 1 || len(got.Tools) != 1 || !got.OK {
+	if got.TraceID != span.ID() || got.Rounds != 1 || got.ToolCount != 1 || got.Tokens != 1000 || !got.OK {
 		t.Fatalf("trace 内容异常: %+v", got)
 	}
-	if got.Tools[0].Name != "search_knowledge" || got.Tools[0].ResultBytes != 2048 {
-		t.Fatalf("工具调用内容异常: %+v", got.Tools[0])
+	if strings.Contains(w.Body.String(), "M14") || strings.Contains(w.Body.String(), "sess-1") || strings.Contains(w.Body.String(), "search_knowledge") {
+		t.Fatal(w.Body.String())
+	}
+	for _, admin := range []bool{false, true} {
+		r := httptest.NewRequest(http.MethodGet, "/v1/traces/"+span.ID(), nil)
+		r.Header.Set("Authorization", "Bearer access-token")
+		if admin {
+			r.Header.Set("X-Admin-Token", "admin-token")
+		}
+		w := httptest.NewRecorder()
+		s.http.Handler.ServeHTTP(w, r)
+		if !admin && w.Code != 403 || admin && (w.Code != 200 || !strings.Contains(w.Body.String(), "search_knowledge") || strings.Contains(w.Body.String(), "M14")) {
+			t.Fatal(w.Code, w.Body)
+		}
 	}
 }
 

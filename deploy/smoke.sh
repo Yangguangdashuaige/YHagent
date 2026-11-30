@@ -24,3 +24,6 @@ curl --fail --silent --noproxy '*' "$base/healthz" | grep -q '"status":"ok"'
 curl --fail --silent --noproxy '*' "$base/readyz" | grep -q '"turn_replay":true'
 curl --fail --silent --noproxy '*' -H 'Authorization: Bearer ci-smoke-token' "$base/v1/desktop/status" | grep -q '"model":"yhagent"'
 test "$(curl --silent --noproxy '*' -o /dev/null -w '%{http_code}' "$base/v1/desktop/status")" = 401
+curl --fail --silent --noproxy '*' "$base/trace.html" | grep -F 'src="/trace-ui.js"' >/dev/null
+curl --fail --silent --noproxy '*' "$base/trace-ui.js" | grep -F '/v1/traces/stats' >/dev/null
+test "$(curl --silent --noproxy '*' -H 'Authorization: Bearer ci-smoke-token' -o /dev/null -w '%{http_code}' "$base/v1/traces/stats")" = 403

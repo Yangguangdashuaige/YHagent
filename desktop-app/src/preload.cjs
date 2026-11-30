@@ -20,6 +20,8 @@ contextBridge.exposeInMainWorld('pet', {
   cancel: () => invoke('cancel'),
   openSource: (id, index) => invoke('open-source', id, index),
   feedback: (id, rating) => invoke('feedback', id, rating),
+  openTrace: id => invoke('open-trace', id),
+  replyRendered: id => invoke('reply-rendered', id),
   loadoutDraft: () => invoke('loadout-draft'),
   compareLoadout: input => invoke('loadout-compare', input),
   memories: () => invoke('memory', 'GET'),

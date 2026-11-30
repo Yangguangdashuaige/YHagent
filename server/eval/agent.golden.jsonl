@@ -28,3 +28,4 @@
 {"id":"A28","turns":["价格确定不了的话请直接告诉我，别猜。今天这个指定的不存在道具值多少？"],"tools_any":[],"answer_any":["名称","名字","全名","道具名"],"forbid":["参考价约","现价约"]}
 {"id":"A29","turns":["持有的东西已经绑定，还能直接在交易行出掉吗？"],"tools_any":["search_knowledge","web_search"],"answer_any":["绑定","交易行"]}
 {"id":"A30","turns":["只想要个大概，入场门槛和花的钱是一个数吗？"],"tools_any":[],"answer_any":["战备","门槛","现金","花费"]}
+{"id":"A31","turns":["收集者缺一件道具，我直接去交易行买来交行吗？"],"tools_any":["search_knowledge","web_search"],"answer_any":["不能","不行","不可以","交不了","无法提交"],"answer_all":["绑定","交易行"]}

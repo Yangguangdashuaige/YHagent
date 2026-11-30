@@ -76,6 +76,10 @@ test('voice preview appears while held and final recognition waits its turn', as
   partial.resolve('迟到的预览');
   await waiting;
   assert.deepEqual(await final, { source: 'shortcut', text: '这里是完整转录' });
+  const timing = transcript.timing(id);
+  assert.match(timing.id, /^[a-f0-9]{32}$/);
+  assert.ok(timing.ms.asr_ready >= timing.ms.ptt_release);
+  assert.ok(timing.ms.ptt_release >= timing.ms.asr_preview);
   assert.equal(transcript.snapshot().phase, 'ready');
   assert.ok(!snapshots.some(state => state?.text === '迟到的预览'));
 });

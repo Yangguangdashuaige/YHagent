@@ -29,6 +29,7 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
@@ -163,6 +164,7 @@ type Server struct {
 	limiter      *ipLimiter // 对话类接口按 IP 限流
 	desktopMu    sync.Mutex
 	desktopCalls map[string]*desktopCall
+	traceKey     [32]byte
 }
 
 // withRateLimit 对话类接口的按 IP 限流中间件（超阈返回 429）
@@ -208,6 +210,9 @@ func New(cfg Config) (*Server, error) {
 		cfg:  cfg,
 		gate: newChatGate(cfg.MaxConcurrentChat, cfg.ChatQueueWait),
 	}
+	if _, err := rand.Read(s.traceKey[:]); err != nil {
+		return nil, fmt.Errorf("trace key: %w", err)
+	}
 	// ChatRPMPerIP：0=默认阈值；负数=显式关闭限流
 	if cfg.ChatRPMPerIP >= 0 {
 		s.limiter = newIPLimiter(cfg.ChatRPMPerIP)
@@ -228,6 +233,7 @@ func New(cfg Config) (*Server, error) {
 	}))
 	mux.HandleFunc("POST /v1/desktop/session", s.withAuth(s.withRateLimit(s.handleNewSession)))
 	mux.HandleFunc("POST /v1/desktop/chat", s.withAuth(s.withRateLimit(s.handleChat)))
+	mux.HandleFunc("POST /v1/desktop/telemetry", s.withAuth(s.handleClientTrace))
 	mux.HandleFunc("POST /v1/desktop/tool-result", s.withAuth(s.handleDesktopReceipt))
 	mux.HandleFunc("POST /v1/desktop/feedback", s.withAuth(s.withRateLimit(s.handleFeedback)))
 	mux.HandleFunc("POST /v1/desktop/loadout", s.withAuth(s.withRateLimit(s.handleDesktopLoadout)))
@@ -245,6 +251,8 @@ func New(cfg Config) (*Server, error) {
 	mux.HandleFunc("POST /v1/knowledge/ingest", s.withAuth(s.handleKnowledgeIngest))
 	// 请求级 trace 查看接口（调用链路观测，需管理员口令，见 handleTraces）
 	mux.HandleFunc("GET /v1/traces", s.withAuth(s.handleTraces))
+	mux.HandleFunc("GET /v1/traces/stats", s.withAuth(s.handleTraceStats))
+	mux.HandleFunc("GET /v1/traces/{id}", s.withAuth(s.handleTraceDetail))
 	// 事件流查看接口（运维事件：服务启停 / 崩溃恢复 / 告警，需管理员口令）
 	mux.HandleFunc("GET /v1/events", s.withAuth(s.handleEvents))
 	// 网页版"访问码"登录时据此校验令牌是否有效，避免发消息才发现 401
@@ -371,6 +379,7 @@ func validateImages(images []string) ([]string, error) {
 }
 
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
 	var req chatRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxChatBodyBytes)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求参数解析失败或体积过大"})
@@ -414,6 +423,39 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "服务器不支持流式响应"})
 		return
+	}
+	span := s.cfg.Tracer.Start(req.SessionID, req.Message, len(images), started)
+	if span != nil {
+		defer span.End("")
+		source := "web"
+		if desktop {
+			switch {
+			case req.ResumeTurn != "":
+				source = "replay"
+			case req.Desktop.Source == "live":
+				source = "live"
+			case req.Desktop.Spoken:
+				source = "voice"
+			case req.Desktop.Interaction:
+				source = "touch"
+			default:
+				source = "text"
+			}
+		}
+		version := r.Header.Get("X-YH-Client-Version")
+		if !desktop || !trace.ValidVersion(version) {
+			version = ""
+		}
+		inputID := r.Header.Get("X-YH-Input-ID")
+		if !desktop || !trace.ValidClientID(inputID) {
+			inputID = ""
+		}
+		span.Identify(source, version, inputID)
+		span.Stage("request_decode", started, "ok")
+		w.Header().Set("X-YH-Trace-ID", span.ID())
+		if req.ResumeTurn == "" && inputID != "" {
+			w.Header().Set("X-YH-Trace-Ticket", s.traceTicket(r, span.ID(), inputID, started.Add(20*time.Minute).Unix()))
+		}
 	}
 
 	// 校验通过即建立 SSE 连接：并发满员时请求也不再快速失败，而是在
@@ -473,7 +515,11 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	// 断线续传：客户端凭 trace 事件拿到的 turn_id 回放 WAL——纯本地回放，
 	// 不抢占上游配额、不重复耗 token，无需走并发闸门。
 	if strings.TrimSpace(req.ResumeTurn) != "" {
-		s.replayTurnWAL(req.ResumeTurn, req.ResumeAfter, req.SessionID, writeEvent)
+		span.ContinueFrom(req.ResumeTurn)
+		replayed := time.Now()
+		outcome := s.replayTurnWAL(req.ResumeTurn, req.ResumeAfter, req.SessionID, writeEvent)
+		span.Stage("wal_replay", replayed, outcome)
+		span.Outcome(outcome)
 		return
 	}
 
@@ -481,10 +527,17 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	// 期间每 5s 推一次 queue 事件（waiting 含自己在内的排队人数）。
 	// 排队时长由用户决定：网页端「停止排队」随时退出（断连即让位）；
 	// 配置了 ChatQueueWait 时超时也会拒绝（SSE error 事件）。
+	queueStarted := time.Now()
 	if !s.gate.tryAcquire() {
 		if !s.gate.acquire(r.Context(), func(waiting int64) {
 			writeEvent("queue", queueEvent{Waiting: waiting})
 		}) {
+			outcome := "queue_timeout"
+			if r.Context().Err() != nil {
+				outcome = "queue_cancelled"
+			}
+			span.Outcome(outcome)
+			span.Stage("queue", queueStarted, outcome)
 			log.Printf("[server] 会话 %s 退出排队（用户停止排队/断连，或超过上限 %s）", req.SessionID, s.gate.waitLimit)
 			writeEvent("error", "当前咨询人数较多，请稍后重试")
 			return
@@ -492,6 +545,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		// 已入场：通知前端把「排队中」恢复成「思考中」（首个 chunk 可能还需数秒）
 		writeEvent("queue", queueEvent{Waiting: 0})
 	}
+	span.Stage("queue", queueStarted, "ok")
 	defer s.gate.release()
 
 	// 客户端断连时 r.Context() 会取消，上游豆包调用随之终止，不白烧 token。
@@ -547,6 +601,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	// 账号身份透传：登录用户（账号令牌）的会话注入长期记忆画像、轮末异步提取用户事实；
 	// 主令牌匿名请求 uid=0，长期记忆能力自动关闭，行为与未启用时一致
 	ctx = ai.WithUID(ctx, uidFromRequest(r))
+	ctx = trace.WithSpan(ctx, span)
 	if desktop {
 		ctx = ai.WithDesktopControls(ctx, s.desktopControls(uidFromRequest(r), req, len(images) != 0, writeEvent))
 	}
@@ -554,6 +609,14 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		writeEvent("chunk", chunk)
 	})
 	if err != nil {
+		switch {
+		case r.Context().Err() != nil || errors.Is(err, context.Canceled):
+			span.Outcome("cancelled")
+		case errors.Is(err, ai.ErrSessionBusy):
+			span.Outcome("session_busy")
+		default:
+			span.FallbackOutcome("error")
+		}
 		log.Printf("[server] 会话 %s 对话失败: %v", req.SessionID, err)
 		writeEvent("error", err.Error())
 		return
@@ -591,6 +654,7 @@ func (s *Server) handleFeedback(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "rating 只支持 1（赞）或 -1（踩）"})
 		return
 	}
+	verifiedTrace := false
 	if r.URL.Path == "/v1/desktop/feedback" {
 		if !s.checkDesktopSession(w, r, req.SessionID) {
 			return
@@ -612,6 +676,15 @@ func (s *Server) handleFeedback(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		req.Answer = answer.String()
+		verifiedTrace = true
+	} else if reTurnID.MatchString(req.TraceID) && req.SessionID != "" && ai.DefaultTurnStore != nil {
+		entries := ai.DefaultTurnStore.ReplayAll(req.TraceID)
+		if len(entries) != 0 && entries[0].SessionID == req.SessionID && entries[len(entries)-1].Kind == "done" {
+			if !s.checkSessionOwnership(w, r, req.SessionID) {
+				return
+			}
+			verifiedTrace = true
+		}
 	}
 	if err := s.cfg.Feedback.Submit(ai.Feedback{
 		TraceID:   req.TraceID,
@@ -624,6 +697,9 @@ func (s *Server) handleFeedback(w http.ResponseWriter, r *http.Request) {
 		log.Printf("[server] 反馈落库失败: %v", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "反馈记录失败，请稍后再试"})
 		return
+	}
+	if verifiedTrace {
+		s.cfg.Tracer.SaveRating(req.TraceID, req.Rating)
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
@@ -920,11 +996,8 @@ func (s *Server) handleTraces(w http.ResponseWriter, r *http.Request) {
 	if limit > tracesMaxLimit {
 		limit = tracesMaxLimit
 	}
-	traces := s.cfg.Tracer.Recent(limit)
-	if traces == nil {
-		traces = []trace.Record{}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"traces": traces})
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"traces": s.cfg.Tracer.Summaries(limit)})
 }
 
 // ---- 事件流查看 + 断线续传 ----
@@ -949,6 +1022,17 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		limit = eventsMaxLimit
 	}
 	events := s.cfg.EventLog.Recent(limit)
+	for i := range events {
+		fields := make(map[string]any)
+		for _, key := range []string{"ms", "ok", "count", "cache_hit", "stale", "status", "failed"} {
+			switch v := events[i].Fields[key].(type) {
+			case float64, bool:
+				fields[key] = v
+			}
+		}
+		events[i].Fields = fields
+	}
+	w.Header().Set("Cache-Control", "no-store")
 	if events == nil {
 		events = []eventlog.Event{}
 	}
@@ -960,16 +1044,16 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 // 不计入，避免 WAL 序号偏移导致补发错位（至少一次语义，客户端按内容条数对齐）。
 // 回放完毕按 WAL 终态发 done（正常结束）或 interrupted（被中断，提示客户端重新生成）；
 // WAL 不存在、已过期或不属于当前会话则发 error。
-func (s *Server) replayTurnWAL(turnID string, afterSeq int, sessionID string, writeEvent func(string, any) bool) {
+func (s *Server) replayTurnWAL(turnID string, afterSeq int, sessionID string, writeEvent func(string, any) bool) string {
 	store := ai.DefaultTurnStore
 	if store == nil {
 		writeEvent("error", "续传功能未启用（WAL 已关闭）")
-		return
+		return "replay_disabled"
 	}
 	all := store.ReplayAll(turnID)
 	if len(all) == 0 {
 		writeEvent("error", "未找到该回合的记录，无法续传")
-		return
+		return "replay_missing"
 	}
 	// 归属校验：WAL 首行 begin 携带 session_id，必须与当前会话一致，防越权回放他人回合
 	belong := false
@@ -981,7 +1065,7 @@ func (s *Server) replayTurnWAL(turnID string, afterSeq int, sessionID string, wr
 	}
 	if !belong {
 		writeEvent("error", "该回合不属于当前会话")
-		return
+		return "replay_forbidden"
 	}
 	skipped := 0
 	for _, e := range all {
@@ -1003,6 +1087,7 @@ func (s *Server) replayTurnWAL(turnID string, afterSeq int, sessionID string, wr
 	switch last.Kind {
 	case "done":
 		writeEvent("done", "")
+		return "replayed"
 	case "interrupted":
 		writeEvent("interrupted", map[string]string{"reason": last.Reason, "turn_id": turnID})
 	default:
@@ -1010,4 +1095,5 @@ func (s *Server) replayTurnWAL(turnID string, afterSeq int, sessionID string, wr
 		// 上游无状态无法接字续生成，提示重新生成
 		writeEvent("interrupted", map[string]string{"reason": "回合进行中，无法续传", "turn_id": turnID})
 	}
+	return "replay_interrupted"
 }

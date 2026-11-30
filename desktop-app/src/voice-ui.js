@@ -145,6 +145,7 @@ window.createPetVoice = function createPetVoice({ bridge, button, prompt, status
     const request = recording;
     if (!request?.held || request.source !== source) return;
     request.held = false;
+    if (request.id) void bridge.voiceStage(request.id, 'release');
     release(request);
     if (!request.node) {
       failure(request, 'starting', '麦克风还没准备好，请按住说话后再松开。');

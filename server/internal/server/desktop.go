@@ -15,11 +15,13 @@ import (
 	"github.com/volcengine/ark-runtime-go/arkruntime/model/chat"
 
 	"yhagent-server/internal/ai"
+	"yhagent-server/internal/trace"
 )
 
 type desktopInput struct {
 	Source      string `json:"source"`
 	Spoken      bool   `json:"spoken"`
+	Interaction bool   `json:"interaction"`
 	AllowScreen bool   `json:"allow_screen"`
 	AllowMotion bool   `json:"allow_motion"`
 	Observation string `json:"observation"`
@@ -138,6 +140,13 @@ func (s *Server) desktopControls(uid int64, req chatRequest, hasImage bool, send
 }
 
 func (s *Server) runDesktopCall(ctx context.Context, uid int64, session, turn, name, args string, send func(string, any) bool) (string, *ai.UserImage) {
+	return s.runDesktopCallWithTimeout(ctx, uid, session, turn, name, args, send, 12*time.Second)
+}
+
+func (s *Server) runDesktopCallWithTimeout(ctx context.Context, uid int64, session, turn, name, args string, send func(string, any) bool, wait time.Duration) (string, *ai.UserImage) {
+	started := time.Now()
+	outcome := "invalid"
+	defer func() { trace.FromContext(ctx).Stage(name+"_receipt", started, outcome) }()
 	if ctx.Err() != nil || len(args) > 4096 || !json.Valid([]byte(args)) {
 		return "本次桌宠操作未执行。", nil
 	}
@@ -159,19 +168,27 @@ func (s *Server) runDesktopCall(ctx context.Context, uid int64, session, turn, n
 		s.desktopMu.Unlock()
 	}()
 	if !send("client_tool", map[string]string{"id": id, "turn_id": turn, "name": name, "arguments": args}) {
+		outcome = "disconnected"
 		return "桌宠连接已关闭。", nil
 	}
-	timer := time.NewTimer(12 * time.Second)
+	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
 	case result := <-call.receipt:
 		if result.Image != "" {
+			outcome = "ok"
 			return result.Text, &ai.UserImage{DataURL: result.Image}
+		}
+		outcome = "ok"
+		if name == "pet_read_screen" {
+			outcome = "no_image"
 		}
 		return result.Text, nil
 	case <-ctx.Done():
+		outcome = "cancelled"
 		return "回合已取消。", nil
 	case <-timer.C:
+		outcome = "timeout"
 		return "桌宠响应超时，未能核实操作结果。", nil
 	}
 }

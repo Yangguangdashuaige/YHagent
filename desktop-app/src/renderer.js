@@ -1,6 +1,23 @@
 const byId = id => document.getElementById(id);
 const bridge = window.pet;
 const view = new URL(location.href).searchParams.get('view');
+const reportedReplies = new Set();
+const pendingReplies = new Set();
+function observeVisibleReply(id, node) {
+  if (!Number.isSafeInteger(id) || reportedReplies.has(id) || pendingReplies.has(id)) return;
+  pendingReplies.add(id);
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    pendingReplies.delete(id);
+    const box = node.getBoundingClientRect();
+    const clip = node.closest('#message-scroll')?.getBoundingClientRect();
+    const top = Math.max(0, clip?.top ?? 0);
+    const bottom = Math.min(window.innerHeight, clip?.bottom ?? window.innerHeight);
+    if (reportedReplies.has(id) || document.hidden || box.height <= 0 || box.bottom <= top || box.top >= bottom || !node.textContent.trim()) return;
+    reportedReplies.add(id);
+    if (reportedReplies.size > 60) reportedReplies.delete(reportedReplies.values().next().value);
+    void bridge.replyRendered(id);
+  }));
+}
 function mountFigure(host, kind = 'puff') {
   if (host.dataset.figure === kind) return;
   const template = byId(kind === 'robot' ? 'figure' : kind === 'operator' ? 'operator-figure' : 'puff-figure');
@@ -101,7 +118,11 @@ if (view === 'pet') {
   const text = byId('bubble-text');
   const caption = byId('bubble-status');
   const hint = byId('bubble-hint');
-  const writer = window.createPetTypewriter(value => { text.textContent = value; });
+  let replyBeingShown;
+  const writer = window.createPetTypewriter(value => {
+    text.textContent = value;
+    if (value) observeVisibleReply(replyBeingShown, text);
+  });
   let placement;
   const alignCard = () => {
     if (!placement) return;
@@ -124,6 +145,7 @@ if (view === 'pet') {
     card.dataset.kind = preview ? 'voice' : 'reply';
     caption.hidden = !preview;
     if (preview) {
+      replyBeingShown = undefined;
       caption.textContent = preview.phase === 'error' ? '录音未完成' : preview.phase === 'ready' ? '已转录' :
         preview.phase === 'recognizing' ? '正在确认转录…' : '正在听…';
       writer.set(preview.text, 'voice:' + preview.id, false);
@@ -133,6 +155,7 @@ if (view === 'pet') {
     }
     const answering = reply?.role === 'assistant' && reply.status === 'running';
     const answer = reply?.role === 'assistant' ? reply.text : '';
+    replyBeingShown = answer ? reply.id : undefined;
     writer.set(answer || (answering ? '正在回答…' : ''), answer ? reply.id : 'waiting', Boolean(answer));
     hint.hidden = !reply?.details;
   };
@@ -273,6 +296,9 @@ if (view === 'pet') {
       row.text.hidden = Boolean(prefix && details.startsWith(prefix));
       row.details.hidden = !details;
       row.detailWriter.set(details, message.id, animate);
+      if (animate) {
+        observeVisibleReply(message.id, row.text.hidden ? row.details : row.text);
+      }
       const note = message.error || (message.status === 'cancelled' ? '已停止' : '');
       if (row.note.textContent !== note) row.note.textContent = note;
       row.note.hidden = !note;
@@ -322,9 +348,16 @@ if (view === 'pet') {
           });
           return button;
         });
-        row.feedback.append(...buttons, notice);
+        const traceLink = document.createElement('button');
+        traceLink.type = 'button';
+        traceLink.textContent = '查看追踪';
+        traceLink.title = '查看详情需要管理员权限';
+        traceLink.addEventListener('click', () => { void bridge.openTrace(message.id); });
+        row.traceLink = traceLink;
+        row.feedback.append(...buttons, traceLink, notice);
       }
       if (canRate) {
+        row.traceLink.hidden = message.rating !== -1;
         row.feedback.children[0].setAttribute('aria-pressed', String(message.rating === 1));
         row.feedback.children[1].setAttribute('aria-pressed', String(message.rating === -1));
       }

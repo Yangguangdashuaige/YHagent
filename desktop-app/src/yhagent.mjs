@@ -154,18 +154,18 @@ export async function accountMemories({ url, token }, method = 'GET', key, value
 }
 
 export function connectDesktopYHagent(config, request = fetch) {
-  const { url, token, getSession, saveSession, allowScreen = () => false, allowMotion = () => false } = config;
+  const { url, token, getSession, saveSession, clientVersion, allowScreen = () => false, allowMotion = () => false } = config;
   const base = normalizeEndpoint(url);
   const legacy = connectYHagent(config, request);
   let legacyOnly = false;
-  const post = (path, payload, signal) => request(`${base}${path}`, {
-    method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
+  const post = (path, payload, signal, metadata = {}) => request(`${base}${path}`, {
+    method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json', ...authHeaders(token), ...metadata },
     body: JSON.stringify(payload), signal,
   });
 
   return async input => {
     if (legacyOnly) return legacy(input);
-    const { text, image, source, spoken, context, signal, onText, onTool, onMetadata } = input;
+    const { text, image, source, spoken, context, signal, onText, onTool, onMetadata, timing } = input;
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(180000)]);
     let session = getSession(source);
     if (!session) {
@@ -185,6 +185,9 @@ export function connectDesktopYHagent(config, request = fetch) {
     let turnID;
     let seen = 0;
     let answer = '';
+    let observationId;
+    let ticket;
+    let outcome = 'error';
     const receipts = new Set();
     const consume = async (response, replay = false) => {
       await requireOK(response);
@@ -204,6 +207,7 @@ export function connectDesktopYHagent(config, request = fetch) {
           turnID = payload.trace_id;
           onMetadata?.({ traceId: turnID, sessionId: session });
         } else if (type === 'chunk') {
+          if (typeof payload === 'string' && payload.trim()) timing?.mark('first_chunk');
           seen++;
           answer += payload;
           onText(payload);
@@ -235,22 +239,40 @@ export function connectDesktopYHagent(config, request = fetch) {
       return false;
     };
     try {
-      const response = await post('/desktop/chat', {
-        session_id: session, message: text, images: image ? [image] : [],
-        desktop: {
-          source, spoken: Boolean(spoken), observation: Array.from(context ?? '').slice(0, 800).join(''),
-          allow_screen: source === 'user' && !image && allowScreen(), allow_motion: source === 'user' && allowMotion(),
-        },
-      }, deadline);
-      if (await consume(response)) return answer;
-    } catch (error) {
-      if (!turnID || deadline.aborted || error.terminal) throw error;
+      try {
+        timing?.mark('request');
+        const response = await post('/desktop/chat', {
+          session_id: session, message: text, images: image ? [image] : [],
+          desktop: {
+            source, spoken: Boolean(spoken), observation: Array.from(context ?? '').slice(0, 800).join(''),
+            allow_screen: source === 'user' && !image && allowScreen(), allow_motion: source === 'user' && allowMotion(),
+          },
+        }, deadline, {
+          ...(timing ? { 'X-YH-Input-ID': timing.id } : {}),
+          ...(clientVersion ? { 'X-YH-Client-Version': clientVersion } : {}),
+        });
+        timing?.mark('headers');
+        observationId = response.headers.get('X-YH-Trace-ID');
+        ticket = response.headers.get('X-YH-Trace-Ticket');
+        if (observationId) onMetadata?.({ traceId: observationId, sessionId: session });
+        if (await consume(response)) { outcome = 'ok'; return answer; }
+      } catch (error) {
+        if (!turnID || deadline.aborted || error.terminal) throw error;
+      }
+      if (turnID && !deadline.aborted) {
+        const resumed = await post('/desktop/chat', { session_id: session, resume_turn: turnID, resume_after: seen }, deadline);
+        if (await consume(resumed, true)) { outcome = 'ok'; return answer; }
+      }
+      throw new Error('连接提前中断，已保留收到的回复。');
+    } finally {
+      if (signal.aborted) outcome = 'cancelled';
+      if (timing && /^t_[a-f0-9]{16}$/.test(observationId || '') && ticket) {
+        void timing.finish(outcome)
+          .then(report => post('/desktop/telemetry', { ...report, trace_id: observationId },
+            AbortSignal.timeout(5000), { 'X-YH-Trace-Ticket': ticket }))
+          .then(response => response.body?.cancel()).catch(() => {});
+      }
     }
-    if (turnID && !deadline.aborted) {
-      const resumed = await post('/desktop/chat', { session_id: session, resume_turn: turnID, resume_after: seen }, deadline);
-      if (await consume(resumed, true)) return answer;
-    }
-    throw new Error('连接提前中断，已保留收到的回复。');
   };
 }
 
