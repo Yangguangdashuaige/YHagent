@@ -12,7 +12,10 @@ import (
 
 // fakeDispatch 返回固定成功结果，记录收到的调用
 func fakeDispatch(calls *[]string) func(context.Context, chat.ChatCompletionMessageToolCall) string {
+	var mu sync.Mutex
 	return func(_ context.Context, call chat.ChatCompletionMessageToolCall) string {
+		mu.Lock()
+		defer mu.Unlock()
 		*calls = append(*calls, call.Function.Name+"|"+call.Function.Arguments)
 		return `{"ok":true}`
 	}
@@ -82,7 +85,8 @@ func TestPlanToolExecution(t *testing.T) {
 
 func TestPlanToolValidation(t *testing.T) {
 	reg := newTestPlanRegistry()
-	tool := newPlanTool(reg, fakeDispatch(&[]string{}))
+	var calls []string
+	tool := newPlanTool(reg, fakeDispatch(&calls))
 	ctx := context.Background()
 
 	// 单步计划拒绝
@@ -108,6 +112,9 @@ func TestPlanToolValidation(t *testing.T) {
 	})); err == nil {
 		t.Error("嵌套 plan_and_execute 应被拒绝")
 	}
+	if len(calls) != 0 {
+		t.Fatalf("无效计划不应派发任何工具，实际 %d 次", len(calls))
+	}
 
 	// 步骤超上限截断到 5（不报错）
 	steps := make([]planStepArgs, 8)
@@ -121,6 +128,9 @@ func TestPlanToolValidation(t *testing.T) {
 	m := out.(map[string]any)
 	if got := len(m["计划执行总览"].([]map[string]any)); got != planMaxSteps {
 		t.Errorf("计划应截断到 %d 步, got %d", planMaxSteps, got)
+	}
+	if len(calls) != planMaxSteps {
+		t.Errorf("只应派发截断保留的 %d 步，实际 %d 次", planMaxSteps, len(calls))
 	}
 }
 
