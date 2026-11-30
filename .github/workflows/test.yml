@@ -23,9 +23,37 @@ jobs:
           node-version: '24'
       - run: go test ./...
         working-directory: server
-      - run: go test -race ./internal/ai ./internal/server ./internal/data/deltaapi ./internal/openaicompat ./internal/knowledge
+      - name: Run Go race checks
         working-directory: server
+        shell: bash
+        run: |
+          set -o pipefail
+          results="$RUNNER_TEMP/go-race.jsonl"
+          if go test -race -json ./internal/ai ./internal/server ./internal/data/deltaapi ./internal/openaicompat ./internal/knowledge 2>&1 | tee "$results"; then
+            exit 0
+          fi
+          node --input-type=module - "$results" <<'EOF'
+          import { readFileSync } from 'node:fs';
+          const failures = new Set();
+          for (const line of readFileSync(process.argv[2], 'utf8').split('\n')) {
+            if (/^go: -race requires cgo/.test(line)) failures.add(line);
+            let event;
+            try { event = JSON.parse(line); } catch { continue; }
+            if (event.Action === 'fail' || event.Action === 'build-fail') {
+              failures.add([event.Package ?? event.ImportPath, event.Test].filter(Boolean).join(' / '));
+            }
+            const output = event.Output?.trim();
+            if (!output) continue;
+            if (output === 'WARNING: DATA RACE') failures.add(output);
+            const frame = output.match(/(?:^|\/)server\/((?:internal|cmd)\/[\w./-]+\.go:\d+)/);
+            if (frame) failures.add(frame[1]);
+          }
+          const details = [...failures].filter(Boolean).slice(0, 25).join('%0A');
+          console.log(`::error title=Go race checks failed::${details || 'See the race check log for details.'}`);
+          EOF
+          exit 1
       - run: bash deploy/smoke.sh
+        if: ${{ !cancelled() }}
 
   desktop:
     runs-on: windows-latest
