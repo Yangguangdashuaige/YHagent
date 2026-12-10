@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { gestures } from './pet-motion.mjs';
+import { LIVE_REPLY_GUIDANCE } from './live-danmaku.mjs';
 
 const SYSTEM = `你是小小轩，陪玩家打《三角洲行动》的队友。讲中文，像在队伍语音里交流：实在、机灵，懂烽火、跑刀、卡战备、撤离这些词，但只在贴合当前话题时用。先接住对方正在说的事，给能马上用的结论。遇到失误可以轻一点开玩笑，玩家着急时把下一步说清楚。别套用「您好」「根据您提供的信息」「很高兴为您服务」，也别句句叫干员或说「收到」。
 闲聊可以这样说：「这把没带出来也正常。要不要复盘一下，是路线绕远了还是撤离点没选好？」需要核对实时数据时可以这样说：「你问的是交易行现在的挂单，还是今天的预测低点？我按你要的那种查。」这些只是交流示例，别复述成通用话术。
@@ -81,6 +82,14 @@ export function normalizeEndpoint(value) {
   url.pathname = url.pathname.replace(/\/+$/, '').replace(/\/chat\/completions$/, '');
   if (!url.pathname.endsWith('/v1')) url.pathname = url.pathname.replace(/\/$/, '') + '/v1';
   return url.toString();
+}
+
+export function tracePageURL(base, traceId) {
+  if (traceId !== undefined && (typeof traceId !== 'string' || !/^t_[0-9a-f]{16}$/.test(traceId))) return null;
+  const target = new URL(normalizeEndpoint(base));
+  target.pathname = target.pathname.replace(/\/v1$/, '/trace.html');
+  if (traceId) target.searchParams.set('trace', traceId);
+  return target.href;
 }
 
 export async function checkYHagent({ url, token }, request = fetch) {
@@ -280,12 +289,12 @@ export function connectYHagent({ url, token, model = 'yhagent', allowScreen = ()
   const endpoint = normalizeEndpoint(url) + '/chat/completions';
   return async ({ text, image, source, spoken, history, context, signal, onText, onReset, onTool }) => {
     const prompt = context ? `${text}\n\n桌宠补充事件：${context}` : text;
-    const channel = source === 'live' ? '本轮来自直播弹幕。接住观众的问题，答案要让第一次听到的人也能听懂。' :
+    const channel = source === 'live' ? LIVE_REPLY_GUIDANCE :
       spoken ? '本轮来自语音。像在连麦中说话，优先短句，别在播报摘要里塞表格、网址或格式符号。' :
       '本轮来自聊天栏。自然说话，明细有多项时每项另起一行。';
     const acts = source === 'user' && allowMotion() ? motionTools : [];
     const bodyCue = acts.length ? '\n玩家明确要你敬礼、跳舞或换位置时，调用桌宠动作工具。动作已接单时自然回应一句。' : '';
-    const start = picture => [{ role: 'system', content: SYSTEM + '\n' + channel + bodyCue }, ...history, {
+    const start = picture => [{ role: 'system', content: source === 'live' ? channel : SYSTEM + '\n' + channel + bodyCue }, ...history, {
       role: 'user',
       content: picture ? [{ type: 'text', text: prompt }, { type: 'image_url', image_url: { url: picture } }] : prompt,
     }];
@@ -302,7 +311,7 @@ export function connectYHagent({ url, token, model = 'yhagent', allowScreen = ()
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
-          model, messages, tools: [...tools, ...acts, ...(allowCapture ? [screenTool] : [])],
+          model, messages, tools: source === 'live' ? [] : [...tools, ...acts, ...(allowCapture ? [screenTool] : [])],
           stream: true, desktop_stream_reply: true,
         }),
         signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]),

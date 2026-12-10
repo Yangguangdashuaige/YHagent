@@ -26,11 +26,7 @@
     <div id="pet-target" class="pet-target" data-pose="idle" data-facing="right">
       <span class="pet-ground" aria-hidden="true"></span>
       <span class="pet-effect" aria-hidden="true"><i></i><i></i><i></i></span>
-      <button id="pet-touch" class="pet-open" type="button" aria-label="触碰小小轩"></button>
-      <div class="pet-controls">
-        <span id="pet-grip" class="grip" title="按住拖动，快速松手可抛出"><i></i><i></i><i></i></span>
-        <button id="pet-open" class="open-chat" type="button" aria-label="打开会话" title="打开会话">···</button>
-      </div>
+      <button id="pet-touch" class="pet-open" type="button" aria-label="小小轩，右键打开菜单"></button>
     </div>
   </main>
   <main id="bubble-view" data-kind="reply" hidden>
@@ -43,14 +39,13 @@
   <main id="panel-view" hidden>
     <header class="top">
       <div class="identity"><span class="avatar" id="avatar"></span><div><h1>小小轩</h1><p id="connection" class="connection"></p></div></div>
-      <button type="button" class="icon" id="hide-panel" title="收起" aria-label="收起">⌄</button>
     </header>
     <nav class="tabs" role="tablist" aria-label="桌宠面板">
       <button type="button" data-tab="chat" role="tab" aria-controls="chat" aria-selected="true">会话</button>
+      <button type="button" data-tab="settings" role="tab" aria-controls="settings" aria-selected="false">设置</button>
+      <button type="button" data-tab="live" role="tab" aria-controls="live" aria-selected="false">直播</button>
       <button type="button" data-tab="loadout" role="tab" aria-controls="loadout" aria-selected="false">配装</button>
       <button type="button" data-tab="events" role="tab" aria-controls="events" aria-selected="false">事件</button>
-      <button type="button" data-tab="live" role="tab" aria-controls="live" aria-selected="false">直播</button>
-      <button type="button" data-tab="settings" role="tab" aria-controls="settings" aria-selected="false">设置</button>
     </nav>
     <section id="chat" class="tab-page chat-page" role="tabpanel" aria-label="会话">
       <div class="message-scroll" id="message-scroll">
@@ -91,17 +86,44 @@
     <section id="live" class="tab-page inner" role="tabpanel" aria-label="直播" hidden>
       <h2>B 站直播</h2>
       <p id="live-status" class="secondary" role="status"></p>
+      <p id="live-reply-status" class="secondary"></p>
       <form id="live-form" class="settings-form">
-        <label for="live-app-id">开放平台项目 ID</label><input id="live-app-id" inputmode="numeric" autocomplete="off">
-        <label for="live-key">Access Key</label><input id="live-key" type="password" autocomplete="off">
-        <label for="live-secret">Access Secret</label><input id="live-secret" type="password" autocomplete="off">
-        <label for="live-code">主播身份码</label><input id="live-code" type="password" autocomplete="off">
+        <label for="live-mode">弹幕来源</label>
+        <select id="live-mode">
+          <option value="official">B 站开放平台</option>
+          <option value="web">B 站房间号直连</option>
+          <option value="window">直播软件窗口（OCR）</option>
+        </select>
+        <div id="live-official-fields" class="live-source-fields">
+          <label for="live-app-id">开放平台项目 ID</label><input id="live-app-id" inputmode="numeric" autocomplete="off">
+          <label for="live-key">Access Key</label><input id="live-key" type="password" autocomplete="off">
+          <label for="live-secret">Access Secret</label><input id="live-secret" type="password" autocomplete="off">
+          <label for="live-code">主播身份码</label><input id="live-code" type="password" autocomplete="off">
+        </div>
+        <div id="live-web-fields" class="live-source-fields" hidden>
+          <label for="live-room">房间号或直播间链接</label><input id="live-room" placeholder="https://live.bilibili.com/房间号" autocomplete="off">
+          <button id="live-web-login" type="button">登录 B 站</button>
+          <p class="secondary">直接收取房间的新弹幕，无需打开直播网页。如 B 站要求登录，点击按钮并在 B 站首页右上角登录，关闭窗口后重新连接。</p>
+        </div>
+        <div id="live-window-fields" class="live-source-fields" hidden>
+          <label for="live-window-list">直播软件窗口</label>
+          <select id="live-window-list"><option value="">请刷新窗口列表</option></select>
+          <div class="control-row">
+            <button id="live-window-refresh" type="button">刷新窗口</button>
+            <button id="live-window-preview" type="button" disabled>预览并框选</button>
+            <button id="live-window-test" type="button" disabled>检查识别（不回复）</button>
+          </div>
+          <p class="secondary">Windows 本地识别。保持直播姬未最小化，在预览里拖动框选聊天区，尽量不框入输入框和统计栏。</p>
+          <canvas id="live-window-canvas" aria-label="拖动框选直播弹幕区域" hidden></canvas>
+          <pre id="live-window-result" class="live-window-result secondary" aria-live="polite" hidden></pre>
+        </div>
         <div class="control-row">
           <button id="live-connect" type="submit" class="primary">连接直播</button>
           <button id="live-resume" type="button" hidden>用已保存凭据连接</button>
           <button id="live-disconnect" type="button" hidden>断开直播</button>
         </div>
-        <label class="check"><input id="pref-live-reply" type="checkbox">回应提到小小轩的弹幕，并将回复显示在 OBS</label>
+        <label class="check"><input id="pref-live-reply" type="checkbox">自动挑选弹幕集中回应，并将回复显示在 OBS</label>
+        <p class="secondary">连接 YHagent 服务后启用。不必点名，小小轩会聚合约 6 秒内的弹幕，优先挑问题和有特点的留言，每轮最多回应 3 条。</p>
       </form>
       <h3>OBS 浮层</h3>
       <div class="control-row">
@@ -120,6 +142,7 @@
         <label for="token">访问令牌</label><input id="token" type="password" autocomplete="off">
         <button type="submit" class="primary">保存连接</button>
         <button type="button" id="connection-test">测试连接</button>
+        <button type="button" id="trace-overview" disabled>打开 Trace</button>
         <button type="button" id="demo">切回本地演示</button>
       </form>
       <p id="settings-status" class="secondary" role="status"></p>

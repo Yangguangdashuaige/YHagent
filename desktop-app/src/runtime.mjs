@@ -1,6 +1,7 @@
 import { projectReply, replyIncludesSummary } from './reply.mjs';
 import { petPositionCommand } from './pet-station.mjs';
 import { TurnTiming } from './telemetry.mjs';
+import { LiveDanmakuBuffer, LIVE_TURN_GAP_MS, LIVE_WINDOW_MS, liveTurnText } from './live-danmaku.mjs';
 
 const MAX_MESSAGES = 60;
 const MAX_EVENTS = 40;
@@ -17,7 +18,13 @@ export class PetRuntime {
   #queuedTouches = { tap: 0, drag: 0 };
   #readScreen;
   #motion;
-  #liveNotes = [];
+  #liveBuffer = new LiveDanmakuBuffer();
+  #liveWindowMs;
+  #liveTimer;
+  #liveReady = false;
+  #voicePriority = false;
+  #nextLiveAt = 0;
+  #liveHistory = [];
   #sequence = 0;
   #messages = [];
   #events = [];
@@ -29,10 +36,12 @@ export class PetRuntime {
     this.#notify = notify;
     this.#readScreen = options.readScreen;
     this.#motion = options.motion;
+    this.#liveWindowMs = options.liveWindowMs ?? LIVE_WINDOW_MS;
     this.#messages = restoredRows(saved.messages, row => {
       if (!Number.isSafeInteger(row.id) || !['user', 'assistant'].includes(row.role) || typeof row.text !== 'string') return null;
       const result = { id: row.id, role: row.role, text: row.text.slice(0, 16000) };
       if (row.role === 'assistant') {
+        if (row.source === 'live') result.source = 'live';
         result.status = ['done', 'error'].includes(row.status) ? row.status : 'cancelled';
         if (typeof row.details === 'string') result.details = row.details.slice(0, 16000);
         if (row.status === 'error' && typeof row.error === 'string') result.error = row.error.slice(0, 300);
@@ -139,16 +148,43 @@ export class PetRuntime {
     this.#start(`用户和桌宠互动：${describeTouches(interactions)}。请简短回应这些动作。`, 'touch', { interactions });
   }
 
-  observeLive({ name, text }) {
-    const content = `观众「${name}」在直播间说：${text}`;
-    if (this.#active) {
-      this.#liveNotes.push(content);
-      if (this.#liveNotes.length > 6) this.#liveNotes.shift();
-      this.#log('queued', '直播互动等待下一轮');
-      this.#emit();
-    } else {
-      this.#start(content, 'live', {});
-    }
+  observeLive(event) {
+    const now = Date.now();
+    if (!this.#liveBuffer.offer(event, now) || this.#liveTimer !== undefined || this.#liveReady) return;
+    this.#liveTimer = setTimeout(() => {
+      this.#liveTimer = undefined;
+      this.#liveReady = true;
+      this.#flushLive();
+    }, Math.max(this.#liveWindowMs, this.#nextLiveAt - now));
+  }
+
+  setVoicePriority(active) {
+    if (this.#voicePriority === active) return;
+    this.#voicePriority = active;
+    // A voice submission and the release can occur in the same event handler.
+    if (!active && this.#liveReady) queueMicrotask(() => this.#flushLive());
+  }
+
+  #flushLive() {
+    if (this.#active || this.#voicePriority || !this.#liveReady) return;
+    this.#liveReady = false;
+    const now = Date.now();
+    const { chosen, candidates } = this.#liveBuffer.take(now);
+    if (!chosen.length) return;
+    this.#nextLiveAt = now + LIVE_TURN_GAP_MS;
+    const { text, displayText } = liveTurnText(chosen);
+    this.#log('live', `弹幕聚合 · ${candidates} 条候选，选取 ${chosen.length} 条`);
+    this.#start(text, 'live', { displayText });
+  }
+
+  stopLive() {
+    clearTimeout(this.#liveTimer);
+    this.#liveTimer = undefined;
+    this.#liveReady = false;
+    this.#nextLiveAt = 0;
+    this.#liveBuffer.clear();
+    this.#liveHistory = [];
+    if (this.#active?.source === 'live') this.cancel();
   }
 
   choose(messageId, option) {
@@ -165,39 +201,36 @@ export class PetRuntime {
     delete turn.reply.options;
     this.#log('cancelled', `停止回合 #${turn.id}`);
     this.#emit();
+    if (this.#liveReady) queueMicrotask(() => this.#flushLive());
   }
 
   setAdapter(adapter, { clearConversation = false } = {}) {
+    this.stopLive();
     this.cancel();
     this.#adapter = adapter;
     this.#history = [];
     if (clearConversation) {
       this.#messages = [];
       this.#events = [];
-      this.#liveNotes = [];
       this.#drainTouches();
     }
   }
 
   dispose() {
     this.#drainTouches();
-    this.#liveNotes = [];
+    this.stopLive();
     this.cancel();
   }
 
-  #start(text, source, { interactions, image, spoken = false, timing = new TurnTiming() }) {
+  #start(text, source, { interactions, image, displayText, spoken = false, timing = new TurnTiming() }) {
     const id = ++this.#sequence;
-    const input = source === 'touch' ? describeTouches(interactions) : (image ? text + '［已附截图］' : text);
-    const reply = { id, role: 'assistant', text: '', status: 'running' };
+    const input = displayText ?? (source === 'touch' ? describeTouches(interactions) : (image ? text + '［已附截图］' : text));
+    const reply = { id, role: 'assistant', text: '', status: 'running', ...(source === 'live' ? { source } : {}) };
     const turn = { id, source, reply, timing, controller: new AbortController(), receipts: new Map(), presented: false, raw: '', screenUsed: false };
     this.#timings.set(id, timing);
     if (this.#timings.size > MAX_MESSAGES) this.#timings.delete(this.#timings.keys().next().value);
-    const touchContext = describeTouches(this.#drainTouches());
-    const context = [
-      ...(touchContext ? [`本轮前的互动：${touchContext}。`] : []),
-      ...this.#liveNotes,
-    ].join('\n');
-    this.#liveNotes = [];
+    const touchContext = source === 'live' ? '' : describeTouches(this.#drainTouches());
+    const context = touchContext ? `本轮前的互动：${touchContext}。` : '';
     this.#active = turn;
     this.#messages.push({ id: -id, role: 'user', text: input }, reply);
     this.#messages.splice(0, Math.max(0, this.#messages.length - MAX_MESSAGES));
@@ -208,6 +241,7 @@ export class PetRuntime {
   }
 
   async #run(turn, text, context, image, source, spoken, interactions) {
+    const history = source === 'live' ? this.#liveHistory : this.#history;
     try {
       const position = source === 'user' && !image && this.#motion ? petPositionCommand(text) : null;
       const result = position ? motionReply(await this.#motion(position)) : await this.#adapter({
@@ -217,7 +251,7 @@ export class PetRuntime {
         spoken,
         timing: turn.timing,
         interactions,
-        history: this.#history.slice(),
+        history: history.slice(),
         context,
         signal: turn.controller.signal,
         onText: delta => {
@@ -242,11 +276,11 @@ export class PetRuntime {
       if (this.#active !== turn) return;
       if (!turn.presented) Object.assign(turn.reply, projectReply(turn.raw || result || '这条没收到，重说一遍？', true));
       turn.reply.status = 'done';
-      this.#history.push({ role: 'user', content: text });
+      history.push({ role: 'user', content: text });
       const { text: summary, details } = turn.reply;
       const complete = !details ? summary : replyIncludesSummary(summary, details) ? details : summary + '\n' + details;
-      this.#history.push({ role: 'assistant', content: complete });
-      this.#history.splice(0, Math.max(0, this.#history.length - 16));
+      history.push({ role: 'assistant', content: complete });
+      history.splice(0, Math.max(0, history.length - 16));
       const usage = turn.reply.usage?.total ? ` · ${turn.reply.usage.total} token` : '';
       const trace = turn.reply.traceId ? ` · ${turn.reply.traceId}` : '';
       this.#log('done', `回合 #${turn.id} 完成${usage}${trace}`);
@@ -259,6 +293,7 @@ export class PetRuntime {
     if (this.#active === turn) {
       this.#active = undefined;
       this.#emit();
+      this.#flushLive();
     }
   }
 
@@ -300,7 +335,7 @@ export class PetRuntime {
         receipt = '已开始显示，内容已送达桌宠会话。';
       }
     }
-    if (call.name === 'pet_ask' && typeof args?.question === 'string' && Array.isArray(args.options)) {
+    if (turn.source !== 'live' && call.name === 'pet_ask' && typeof args?.question === 'string' && Array.isArray(args.options)) {
       const options = [...new Set(args.options.filter(option => typeof option === 'string')
         .map(option => option.trim().slice(0, 80)).filter(Boolean))].slice(0, 4);
       if (args.question.trim() && options.length) {

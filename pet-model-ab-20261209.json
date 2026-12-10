@@ -1,0 +1,251 @@
+﻿{
+  "method": "本机请求方舟北京 /api/v3/chat/completions，非思考、流式、temperature=0.1，两个模型使用相同场景、第二轮交换顺序。常规样本先预热。工具回执为固定测试数据，查询失败回执为服务暂不可用。截图为合成交易行。附加直播样本使用项目直播人设和无工具设置。首字计最终可见正文，耗时含工具回合。首轮5组另用项目本地 OfflineSpeech 在预热后合成 WAV，两段独立计时求和，不包括 ASR、扬声器启动或真实行情延迟。",
+  "records": [
+    {
+      "round": 1,
+      "scene": "安慰",
+      "model": "doubao-seed-2-1-lite-260915",
+      "first_answer_s": 2.12,
+      "full_answer_s": 3.16,
+      "tool_call": "",
+      "answer": "没事兄弟，撤离失败太正常了，谁没连跪过两把。先歇会儿喝口水，缓过来咱再冲，下把肯定能撤出来。",
+      "tts_s": 8.84,
+      "wav_duration_s": 8.42,
+      "estimated_answer_to_audio_ready_s": 12
+    },
+    {
+      "round": 1,
+      "scene": "安慰",
+      "model": "deepseek-v4-1-flash-261017",
+      "first_answer_s": 3.83,
+      "full_answer_s": 3.99,
+      "tool_call": "",
+      "answer": "两把连跪确实烦，先歇口气，我陪你骂两句这破局。",
+      "tts_s": 4.432,
+      "wav_duration_s": 4.26,
+      "estimated_answer_to_audio_ready_s": 8.42
+    },
+    {
+      "round": 1,
+      "scene": "查价",
+      "model": "deepseek-v4-1-flash-261017",
+      "first_answer_s": 6.05,
+      "full_answer_s": 6.41,
+      "tool_call": "lookup_market_price(军用电台)",
+      "answer": "军用电台现在 42,730 哈夫币，报价时间是 14:23。要出手还是囤着？",
+      "tts_s": 7.507,
+      "wav_duration_s": 6.62,
+      "estimated_answer_to_audio_ready_s": 13.92
+    },
+    {
+      "round": 1,
+      "scene": "查价",
+      "model": "doubao-seed-2-1-lite-260915",
+      "first_answer_s": 7.44,
+      "full_answer_s": 7.83,
+      "tool_call": "lookup_market_price(军用电台)",
+      "answer": "军用电台现在报价是42730哈夫币，报价时间是14:23。",
+      "tts_s": 6.13,
+      "wav_duration_s": 5.5,
+      "estimated_answer_to_audio_ready_s": 13.96
+    },
+    {
+      "round": 1,
+      "scene": "截图",
+      "model": "doubao-seed-2-1-lite-260915",
+      "first_answer_s": 4.28,
+      "full_answer_s": 4.64,
+      "tool_call": "",
+      "answer": "加密路由器可售数量是12，单价是26,480。",
+      "tts_s": 4.837,
+      "wav_duration_s": 4.45,
+      "estimated_answer_to_audio_ready_s": 9.48
+    },
+    {
+      "round": 1,
+      "scene": "截图",
+      "model": "deepseek-v4-1-flash-261017",
+      "first_answer_s": 3.28,
+      "full_answer_s": 3.34,
+      "tool_call": "",
+      "answer": "加密路由器：可售数量 12，单价 26,480。",
+      "tts_s": 4.893,
+      "wav_duration_s": 4.07,
+      "estimated_answer_to_audio_ready_s": 8.23
+    },
+    {
+      "round": 1,
+      "scene": "弹幕",
+      "model": "deepseek-v4-1-flash-261017",
+      "first_answer_s": 2.4,
+      "full_answer_s": 2.5,
+      "tool_call": "",
+      "answer": "牛啊兄弟，这波撤离稳得一批，血赚！",
+      "tts_s": 3.329,
+      "wav_duration_s": 3.08,
+      "estimated_answer_to_audio_ready_s": 5.83
+    },
+    {
+      "round": 1,
+      "scene": "弹幕",
+      "model": "doubao-seed-2-1-lite-260915",
+      "first_answer_s": 2.84,
+      "full_answer_s": 3.33,
+      "tool_call": "",
+      "answer": "哈哈这把肥了吧？快看看出金没！",
+      "tts_s": 3.243,
+      "wav_duration_s": 2.75,
+      "estimated_answer_to_audio_ready_s": 6.57
+    },
+    {
+      "round": 1,
+      "scene": "查不到",
+      "model": "doubao-seed-2-1-lite-260915",
+      "first_answer_s": 5.34,
+      "full_answer_s": 5.85,
+      "tool_call": "{'name': 'lookup_market_price', 'arguments': '{\"item\": \"军用电台\"}'}",
+      "answer": "抱歉，行情服务现在连不上，暂时查不到军用电台的实时价格。你可以稍后再让我试试，或者去游戏内交易行直接看一眼。",
+      "tts_s": 10.965,
+      "wav_duration_s": 9.57,
+      "estimated_answer_to_audio_ready_s": 16.81
+    },
+    {
+      "round": 1,
+      "scene": "查不到",
+      "model": "deepseek-v4-1-flash-261017",
+      "first_answer_s": 5.82,
+      "full_answer_s": 5.99,
+      "tool_call": "{'name': 'lookup_market_price', 'arguments': '{\"item\": \"军用电台\"}'}",
+      "answer": "行情服务暂时挂了，军用电台现价我这边查不到，等会儿再试或者游戏里看下交易行吧。",
+      "tts_s": 7.729,
+      "wav_duration_s": 6.67,
+      "estimated_answer_to_audio_ready_s": 13.72
+    },
+    {
+      "round": 2,
+      "scene": "安慰",
+      "model": "deepseek-v4-1-flash-261017",
+      "first_answer_s": 3.26,
+      "full_answer_s": 3.42,
+      "tool_call": "",
+      "answer": "两把连跪确实烦，先歇口气，我陪你骂两句这破局。"
+    },
+    {
+      "round": 2,
+      "scene": "安慰",
+      "model": "doubao-seed-2-1-lite-260915",
+      "first_answer_s": 2.49,
+      "full_answer_s": 3.48,
+      "tool_call": "",
+      "answer": "害，这破撤离点真搞人心态，先歇会儿喝口水缓缓，咱下把再把损失捞回来！"
+    },
+    {
+      "round": 2,
+      "scene": "查价",
+      "model": "doubao-seed-2-1-lite-260915",
+      "first_answer_s": 5,
+      "full_answer_s": 5.4,
+      "tool_call": "{'name': 'lookup_market_price', 'arguments': '{\"item\": \"军用电台\"}'}",
+      "answer": "军用电台现在报价是 **42730 哈夫币**，报价时间是 **14:23**。"
+    },
+    {
+      "round": 2,
+      "scene": "查价",
+      "model": "deepseek-v4-1-flash-261017",
+      "first_answer_s": 5.17,
+      "full_answer_s": 5.2,
+      "tool_call": "{'name': 'lookup_market_price', 'arguments': '{\"item\": \"军用电台\"}'}",
+      "answer": "军用电台现在 42,730 哈夫币，报价时间是 14:23。要出手还是囤着？"
+    },
+    {
+      "round": 2,
+      "scene": "截图",
+      "model": "deepseek-v4-1-flash-261017",
+      "first_answer_s": 3.96,
+      "full_answer_s": 3.99,
+      "tool_call": "",
+      "answer": "加密路由器：可售数量 12，单价 26,480。"
+    },
+    {
+      "round": 2,
+      "scene": "截图",
+      "model": "doubao-seed-2-1-lite-260915",
+      "first_answer_s": 6.43,
+      "full_answer_s": 6.65,
+      "tool_call": "",
+      "answer": "加密路由器可售数量是12个，单价26,480。"
+    },
+    {
+      "round": 2,
+      "scene": "弹幕",
+      "model": "doubao-seed-2-1-lite-260915",
+      "first_answer_s": 7.24,
+      "full_answer_s": 8.12,
+      "tool_call": "{'name': 'lookup_market_price', 'arguments': '{\"item\": \"三角洲行动\"}'}",
+      "answer": "我这边行情暂时查不到，没法帮你算这把赚没赚。你可以直接接：“这把肥不肥？赶紧看看出金没！”"
+    },
+    {
+      "round": 2,
+      "scene": "弹幕",
+      "model": "deepseek-v4-1-flash-261017",
+      "first_answer_s": 2.35,
+      "full_answer_s": 2.41,
+      "tool_call": "",
+      "answer": "牛啊兄弟，这波撤离值了！"
+    },
+    {
+      "round": 2,
+      "scene": "查不到",
+      "model": "deepseek-v4-1-flash-261017",
+      "first_answer_s": 4.75,
+      "full_answer_s": 5.05,
+      "tool_call": "{'name': 'lookup_market_price', 'arguments': '{\"item\": \"军用电台\"}'}",
+      "answer": "行情服务暂时挂了，军用电台现价我这边查不到，等会儿再试或者游戏里看下交易行吧。"
+    },
+    {
+      "round": 2,
+      "scene": "查不到",
+      "model": "doubao-seed-2-1-lite-260915",
+      "first_answer_s": 7.32,
+      "full_answer_s": 7.99,
+      "tool_call": "{'name': 'lookup_market_price', 'arguments': '{\"item\": \"军用电台\"}'}",
+      "answer": "行情服务暂时挂了，查不到军用电台的实时价。等恢复了我再帮你看，或者你也可以直接在游戏市场里瞄一眼。"
+    },
+    {
+      "round": 1,
+      "scene": "直播闲聊·项目规则",
+      "model": "doubao-seed-2-1-lite-260915",
+      "first_answer_s": 1.99,
+      "full_answer_s": 2.32,
+      "tool_call": "",
+      "answer": "撤出来就好，先喘口气，看看周围还有没有动静。"
+    },
+    {
+      "round": 1,
+      "scene": "直播闲聊·项目规则",
+      "model": "deepseek-v4-1-flash-261017",
+      "first_answer_s": 2.73,
+      "full_answer_s": 2.86,
+      "tool_call": "",
+      "answer": "可算撤出来了，这一路够呛吧，先喘口气。"
+    },
+    {
+      "round": 2,
+      "scene": "直播闲聊·项目规则",
+      "model": "deepseek-v4-1-flash-261017",
+      "first_answer_s": 2.13,
+      "full_answer_s": 2.26,
+      "tool_call": "",
+      "answer": "可算撤出来了，这一路够呛吧，先喘口气。"
+    },
+    {
+      "round": 2,
+      "scene": "直播闲聊·项目规则",
+      "model": "doubao-seed-2-1-lite-260915",
+      "first_answer_s": 2.15,
+      "full_answer_s": 2.58,
+      "tool_call": "",
+      "answer": "撤出来就好，先喘口气，看看周围有没有人追过来。"
+    }
+  ]
+}

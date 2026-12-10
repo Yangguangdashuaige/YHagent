@@ -15,9 +15,31 @@ export class VoiceTranscript {
   }
 
   snapshot() {
-    if (!this.#active) return null;
+    if (!this.#active || this.#active.phase === 'draft') return null;
     const { id, phase, text } = this.#active;
     return { id, phase, text };
+  }
+
+  get blocksLive() {
+    return !!this.#active && this.#active.phase !== 'error' && !this.#active.priorityReleased;
+  }
+
+  releasePriority(id) {
+    if (!this.#active || this.#active.id !== id || this.#active.priorityReleased) return;
+    this.#active.priorityReleased = true;
+    this.#notify();
+  }
+
+  keepDraft(id) {
+    if (this.#active?.id !== id || this.#active.phase !== 'ready' || this.#active.source !== 'button') return;
+    this.#active.phase = 'draft';
+    this.#notify();
+  }
+
+  cancelPanelInput() {
+    if (this.#active?.source !== 'button') return false;
+    this.cancel(this.#active.id);
+    return true;
   }
 
   begin(source) {

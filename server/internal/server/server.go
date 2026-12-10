@@ -602,10 +602,15 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	// 主令牌匿名请求 uid=0，长期记忆能力自动关闭，行为与未启用时一致
 	ctx = ai.WithUID(ctx, uidFromRequest(r))
 	ctx = trace.WithSpan(ctx, span)
+	messageForAgent := req.Message
 	if desktop {
-		ctx = ai.WithDesktopControls(ctx, s.desktopControls(uidFromRequest(r), req, len(images) != 0, writeEvent))
+		var liveLookup bool
+		if req.Desktop.Source == "live" {
+			messageForAgent, liveLookup = desktopLiveTurn(req.Message)
+		}
+		ctx = ai.WithDesktopControls(ctx, s.desktopControls(uidFromRequest(r), req, len(images) != 0, liveLookup, writeEvent))
 	}
-	err = s.cfg.Chat.ChatWithSessionImages(ctx, req.SessionID, req.Message, images, func(chunk string) {
+	err = s.cfg.Chat.ChatWithSessionImages(ctx, req.SessionID, messageForAgent, images, func(chunk string) {
 		writeEvent("chunk", chunk)
 	})
 	if err != nil {

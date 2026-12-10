@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { PetRuntime } from '../src/runtime.mjs';
-import { checkYHagent, connectYHagent } from '../src/yhagent.mjs';
+import { LiveDanmakuBuffer, LIVE_TURN_GAP_MS, LIVE_WINDOW_MS } from '../src/live-danmaku.mjs';
+import { VoiceTranscript } from '../src/transcript.mjs';
+import { checkYHagent, connectYHagent, tracePageURL } from '../src/yhagent.mjs';
 import { allowsAudioPermission, voiceTransitions } from '../src/voice-hotkey.mjs';
 
 const say = (id, script, details) => ({ id, name: 'pet_say', arguments: JSON.stringify({ script, details }) });
@@ -42,7 +44,8 @@ test('duplicate tool calls reuse their receipt without replacing the shown detai
   assert.equal(state.events.filter(event => event.kind === 'duplicate').length, 1);
 });
 
-test('desktop gestures execute once in a user turn and never from a live comment', async () => {
+test('desktop gestures execute once in a user turn and never from a live comment', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const actions = [];
   const receipts = [];
   const runtime = new PetRuntime(async ({ onTool }) => {
@@ -53,10 +56,250 @@ test('desktop gestures execute once in a user turn and never from a live comment
   runtime.submit('敬个礼');
   await Promise.resolve();
   runtime.observeLive({ name: '观众', text: '小小轩敬个礼' });
+  t.mock.timers.tick(LIVE_WINDOW_MS);
   await Promise.resolve();
   assert.deepEqual(actions, [{ type: 'act', actions: ['salute'] }]);
   assert.equal(receipts[0], receipts[1]);
   assert.match(receipts[2], /未执行/);
+});
+
+const liveCandidates = input => JSON.parse(input.text.split('\n').at(-1));
+
+test('a quiet live room sends speaker names as context and asks for a reply without addressing them by name', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const requests = [];
+  const runtime = new PetRuntime(async input => { requests.push(input); return '我在这儿陪你们呢。'; }, () => {});
+  const name = '晚上总是吃不饱';
+  const lines = ['别忘了带装备', '你在干啥', '小小轩你好矮'];
+  for (const text of lines) runtime.observeLive({ name, text });
+  t.mock.timers.tick(LIVE_WINDOW_MS);
+  await Promise.resolve();
+  assert.equal(requests.length, 1);
+  assert.match(requests[0].text, /昵称只用来分辨谁说了哪句.*不主动念出昵称或 ID/);
+  assert.deepEqual(new Set(liveCandidates(requests[0])), new Set(lines.map(text => ({ name, text }))));
+  assert.match(runtime.snapshot().messages.at(-1).text, /陪你们/);
+  assert.doesNotMatch(runtime.snapshot().messages.at(-1).text, /晚上总是吃不饱/);
+  runtime.dispose();
+});
+
+test('Trace links work without feedback and never put credentials in the opened URL', () => {
+  const id = 't_0123456789abcdef';
+  assert.equal(tracePageURL('https://example.com/yh/v1', id), `https://example.com/yh/trace.html?trace=${id}`);
+  assert.equal(tracePageURL('http://127.0.0.1:8080'), 'http://127.0.0.1:8080/trace.html');
+  assert.equal(tracePageURL('http://127.0.0.1:8080', 't_not-valid'), null);
+  assert.throws(() => tracePageURL('https://example.com/?token=secret'));
+});
+
+test('a full live queue still makes space for a specific question', () => {
+  const queue = new LiveDanmakuBuffer();
+  for (let i = 0; i < 100; i++) {
+    queue.offer({ name: `观众${i}`, text: `主播正在直播第 ${i} 场` }, 1);
+  }
+  queue.offer({ name: '新观众', text: '背包超重时哪个撤离点可以用？' }, 2);
+  const { candidates, chosen } = queue.take(3);
+  assert.equal(candidates, 48);
+  assert.equal(chosen[0].name, '新观众');
+});
+
+test('live bursts pick distinct questions and substantive comments without a mention', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const inputs = [];
+  const runtime = new PetRuntime(async input => { inputs.push(input); return '统一回复。'; }, () => {});
+  try {
+    for (let i = 0; i < 60; i++) {
+      runtime.observeLive({ name: `观众${i}`, text: '6666' });
+      runtime.observeLive({ name: `路人${i}`, text: '夜视仪怎么开？' });
+    }
+    runtime.observeLive({ name: '重复的人', text: '夜视仪怎么开?' });
+    runtime.observeLive({ name: '甲', text: '没有高倍镜时可以用哪把枪？' });
+    runtime.observeLive({ name: '甲', text: '跑图怎么走？' });
+    runtime.observeLive({ name: '乙', text: '刚才绕后被队友提前发现那段特别精彩' });
+    t.mock.timers.tick(LIVE_WINDOW_MS - 1);
+    assert.equal(inputs.length, 0);
+    t.mock.timers.tick(1);
+    assert.equal(inputs.length, 1);
+    assert.equal(inputs[0].source, 'live');
+    assert.match(inputs[0].text, /不主动念出昵称或 ID/);
+    const selected = liveCandidates(inputs[0]);
+    assert.equal(selected.length, 3);
+    assert.equal(selected.filter(row => row.text.includes('夜视仪')).length, 1);
+    assert.equal(selected.filter(row => /没有高倍镜|跑图怎么走/.test(row.text)).length, 1);
+    assert.ok(selected.some(row => row.text.includes('刚才绕后')));
+    assert.deepEqual(new Set(selected.map(row => row.name)), new Set(['路人0', '甲', '乙']));
+    assert.doesNotMatch(runtime.snapshot().messages[0].text, /JSON|6666/);
+    await Promise.resolve();
+    assert.equal(runtime.snapshot().messages.at(-1).source, 'live');
+    assert.equal(runtime.archive().history.length, 0);
+
+    runtime.observeLive({ name: '丙', text: '撤离点什么时候开放？' });
+    t.mock.timers.tick(LIVE_TURN_GAP_MS - 1);
+    assert.equal(inputs.length, 1);
+    t.mock.timers.tick(1);
+    assert.equal(inputs.length, 2);
+  } finally { runtime.dispose(); }
+});
+
+test('a ready live batch waits for private chat and can be dropped without cancelling it', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const inputs = [];
+  const pending = [];
+  const runtime = new PetRuntime(input => {
+    inputs.push(input);
+    const waiter = Promise.withResolvers();
+    pending.push(waiter);
+    return waiter.promise;
+  }, () => {});
+  try {
+    runtime.submit('只在私聊的消息');
+    runtime.observeLive({ name: '观众', text: '游戏里怎么开启夜视仪？' });
+    t.mock.timers.tick(LIVE_WINDOW_MS);
+    assert.equal(inputs.length, 1);
+    assert.equal(inputs[0].signal.aborted, false);
+    pending[0].resolve('私聊回复');
+    await Promise.resolve();
+    assert.equal(inputs.length, 2);
+    assert.equal(inputs[1].source, 'live');
+    assert.deepEqual(inputs[1].history, []);
+    assert.equal(inputs[1].context, '');
+
+    runtime.observeLive({ name: '待清除', text: '今晚什么时候下播？' });
+    runtime.submit('继续私聊');
+    assert.equal(inputs[1].signal.aborted, true);
+    assert.doesNotMatch(inputs[2].context, /夜视仪|下播/);
+    runtime.stopLive();
+    assert.equal(inputs[2].signal.aborted, false);
+    pending[2].resolve('仍在私聊');
+    await Promise.resolve();
+    t.mock.timers.tick(60_000);
+    assert.equal(inputs.length, 3);
+  } finally { runtime.dispose(); }
+});
+
+test('live messages that waited too long are dropped instead of answered after a long turn', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const privateReply = Promise.withResolvers();
+  const inputs = [];
+  const runtime = new PetRuntime(input => { inputs.push(input); return privateReply.promise; }, () => {});
+  try {
+    runtime.submit('长问题');
+    runtime.observeLive({ name: '观众', text: '这张地图怎么撤离？' });
+    t.mock.timers.tick(46_000);
+    runtime.observeLive({ name: '后来', text: '这把枪多少钱？' });
+    privateReply.resolve('长回复');
+    await Promise.resolve();
+    assert.equal(inputs.length, 2);
+    assert.deepEqual(liveCandidates(inputs[1]), [{ name: '后来', text: '这把枪多少钱？' }]);
+  } finally { runtime.dispose(); }
+});
+
+test('hotkey voice holds ready live batches through recording, recognition and the private turn', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const inputs = [];
+  const replies = [];
+  const runtime = new PetRuntime(input => {
+    inputs.push(input);
+    const reply = Promise.withResolvers();
+    replies.push(reply);
+    return reply.promise;
+  }, () => {});
+  const recognized = Promise.withResolvers();
+  const voice = new VoiceTranscript(() => recognized.promise, () => runtime.setVoicePriority(voice.blocksLive));
+  try {
+    runtime.observeLive({ name: '甲', text: '夜视仪怎么开？' });
+    t.mock.timers.tick(LIVE_WINDOW_MS);
+    assert.deepEqual(inputs.map(row => row.source), ['live']);
+
+    const id = voice.begin('shortcut');
+    assert.equal(inputs[0].signal.aborted, false);
+    assert.equal(voice.cancelPanelInput(), false);
+    runtime.observeLive({ name: '乙', text: '这把枪要怎么买？' });
+    t.mock.timers.tick(LIVE_TURN_GAP_MS);
+    assert.equal(inputs.length, 1);
+
+    const final = voice.finish(id, '录音');
+    assert.equal(voice.snapshot().phase, 'recognizing');
+    await Promise.resolve();
+    assert.equal(inputs.length, 1);
+    recognized.resolve('等等，我先说句话。');
+    const result = await final;
+    await Promise.resolve();
+    assert.equal(voice.snapshot().phase, 'ready');
+    assert.equal(inputs.length, 1);
+    assert.equal(inputs[0].signal.aborted, false);
+
+    runtime.submit(result.text, undefined, { spoken: true });
+    assert.equal(inputs[0].signal.aborted, true);
+    voice.releasePriority(id);
+    await Promise.resolve();
+    assert.deepEqual(inputs.map(row => row.source), ['live', 'user']);
+    replies[1].resolve('听到了。');
+    await Promise.resolve();
+    assert.deepEqual(inputs.map(row => row.source), ['live', 'user', 'live']);
+    assert.deepEqual(liveCandidates(inputs[2]), [{ name: '乙', text: '这把枪要怎么买？' }]);
+  } finally { runtime.dispose(); }
+});
+
+test('a panel voice draft holds live replies until cleared or the panel is closed', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const inputs = [];
+  const oldReply = Promise.withResolvers();
+  const runtime = new PetRuntime(input => {
+    inputs.push(input);
+    return input.source === 'user' ? oldReply.promise : Promise.resolve('回复');
+  }, () => {});
+  const voice = new VoiceTranscript(async () => '还没编辑完', () => runtime.setVoicePriority(voice.blocksLive));
+  try {
+    runtime.submit('上一个问题');
+    const oldId = voice.begin('button');
+    const id = voice.begin('button');
+    runtime.observeLive({ name: '甲', text: '撤离点在哪里？' });
+    t.mock.timers.tick(LIVE_WINDOW_MS);
+    await voice.finish(id, '录音');
+    voice.keepDraft(id);
+    voice.releasePriority(oldId);
+    voice.cancel(oldId);
+    await Promise.resolve();
+    assert.equal(voice.snapshot(), null);
+    assert.equal(voice.blocksLive, true);
+    assert.equal(inputs[0].signal.aborted, false);
+    oldReply.resolve('完整回答');
+    await Promise.resolve();
+    assert.equal(runtime.snapshot().messages.at(-1).status, 'done');
+    assert.equal(inputs.length, 1);
+
+    assert.equal(voice.cancelPanelInput(), true);
+    await Promise.resolve();
+    assert.equal(voice.blocksLive, false);
+    assert.deepEqual(inputs.map(row => row.source), ['user', 'live']);
+  } finally { runtime.dispose(); }
+});
+
+test('recording failure releases live priority while the voice error is still visible', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const inputs = [];
+  const oldReply = Promise.withResolvers();
+  const runtime = new PetRuntime(input => {
+    inputs.push(input);
+    return input.source === 'user' ? oldReply.promise : Promise.resolve('回复');
+  }, () => {});
+  const voice = new VoiceTranscript(async () => '', () => runtime.setVoicePriority(voice.blocksLive));
+  try {
+    runtime.submit('上一个问题');
+    const id = voice.begin('shortcut');
+    runtime.observeLive({ name: '观众', text: '你今天打哪张图？' });
+    t.mock.timers.tick(LIVE_WINDOW_MS);
+    assert.equal(inputs.length, 1);
+    voice.fail(id, '没有录到声音。');
+    await Promise.resolve();
+    assert.equal(voice.snapshot().phase, 'error');
+    assert.equal(voice.blocksLive, false);
+    assert.equal(inputs[0].signal.aborted, false);
+    assert.equal(inputs.length, 1);
+    oldReply.resolve('完整回答');
+    await Promise.resolve();
+    assert.equal(runtime.snapshot().messages.find(row => row.role === 'assistant').text, '完整回答');
+    assert.deepEqual(inputs.map(row => row.source), ['user', 'live']);
+  } finally { runtime.dispose(); }
 });
 
 test('a spoken or typed stay command is handled locally and confirms only after the save', async () => {
@@ -107,7 +350,8 @@ test('voice and live replies get separate delivery guidance and only user turns 
   await adapter({ ...common, source: 'user', spoken: true });
   await adapter({ ...common, source: 'live' });
   assert.match(requests[0].messages[0].content, /来自语音/);
-  assert.match(requests[1].messages[0].content, /来自直播弹幕/);
+  assert.match(requests[1].messages[0].content, /陪主播和观众聊天/);
+  assert.deepEqual(requests[1].tools, []);
   assert.ok(requests[0].tools.some(tool => tool.function.name === 'pet_act'));
   assert.ok(!requests[1].tools.some(tool => tool.function.name === 'pet_act'));
   assert.equal(requests[0].messages.at(-1).content, common.text);

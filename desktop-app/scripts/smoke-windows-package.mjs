@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { access, readFile, stat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 assert.equal(process.platform, 'win32');
-const dist = fileURLToPath(new URL('../dist/', import.meta.url));
+const dist = process.argv[2] ? resolve(process.argv[2]) : fileURLToPath(new URL('../dist/', import.meta.url));
 const { version } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
 const installer = join(dist, `Xiaoxiaoxuan-${version}-x64-Setup.exe`);
 assert.ok((await stat(installer)).size > 10_000_000, 'installer payload is missing');

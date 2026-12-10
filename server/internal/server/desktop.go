@@ -96,18 +96,21 @@ func desktopTools(d desktopInput, hasImage bool) map[string]chat.ChatCompletionT
 	return tools
 }
 
-func (s *Server) desktopControls(uid int64, req chatRequest, hasImage bool, send func(string, any) bool) ai.DesktopControls {
+func (s *Server) desktopControls(uid int64, req chatRequest, hasImage, liveLookup bool, send func(string, any) bool) ai.DesktopControls {
 	d := req.Desktop
 	prompt := "\n\n桌宠小小轩语气：像三角洲行动的连麦队友，先给能马上用的结论，问什么答什么。闲聊可以轻松自然，查价、任务和配装以工具结果为准，保留准确的数值、时间和适用条件。现金支出、战备门槛、市场当前价和预测低点分别说清。先用最多三句话交代全部关键信息。需要补充时，另起一行写 <<<详情>>>，随后给出明细、步骤和来源。不要添加模板式问候。"
 	if d.Source == "live" {
-		prompt += " 本轮来自直播弹幕，回答要让第一次听到的观众也听得懂。"
+		prompt = desktopLivePersona
+		if liveLookup {
+			prompt += "\n有人明确问了游戏信息。只查这个问题需要的内容，查完用短句把答案说清，不顺带推销其他能力或列无关选项。没有核实实时数据就直说。"
+		}
 	} else if d.Spoken {
 		prompt += " 本轮来自语音，正文用短句，链接和表格放详情。"
 	}
 	var screenUsed atomic.Bool
 	var results sync.Map
 	return ai.DesktopControls{
-		Prompt: prompt, Observation: d.Observation, Live: d.Source == "live", Tools: desktopTools(d, hasImage),
+		Prompt: prompt, Observation: d.Observation, Live: d.Source == "live", LiveLookup: liveLookup, Tools: desktopTools(d, hasImage),
 		Call: func(ctx context.Context, turn string, call chat.ChatCompletionMessageToolCall) (string, *ai.UserImage) {
 			name := call.Function.Name
 			if name == "pet_read_screen" && !screenUsed.CompareAndSwap(false, true) {

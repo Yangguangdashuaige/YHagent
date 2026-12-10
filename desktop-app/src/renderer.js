@@ -30,7 +30,6 @@ if (view === 'pet') {
   byId('pet-view').hidden = false;
   const target = byId('pet-target');
   const button = byId('pet-touch');
-  const grip = byId('pet-grip');
   mountFigure(button);
   const updateRig = window.createPetRig(target, button, bridge.figureTexture);
   for (const file of ['rain-operator/walk.png', 'rain-operator/actions.png', 'puff/actions.png']) {
@@ -55,7 +54,7 @@ if (view === 'pet') {
     const node = event.currentTarget;
     heldPointer = { id: event.pointerId, node };
     node.setPointerCapture(event.pointerId);
-    void bridge.drag(true, node === button ? 'body' : 'grip', event.pointerType === 'mouse');
+    void bridge.drag(true, 'body', event.pointerType === 'mouse');
   }
   function forgetPointer() {
     if (!heldPointer) return;
@@ -68,17 +67,14 @@ if (view === 'pet') {
     forgetPointer();
     void bridge.drag(false, event.type === 'pointercancel' || event.type === 'lostpointercapture');
   }
-  for (const node of [button, grip]) {
-    node.addEventListener('pointerdown', startDrag);
-    node.addEventListener('lostpointercapture', releasePet);
-  }
+  button.addEventListener('pointerdown', startDrag);
+  button.addEventListener('lostpointercapture', releasePet);
   window.addEventListener('pointerup', releasePet, true);
   window.addEventListener('pointercancel', releasePet, true);
   bridge.onDragEnded(forgetPointer);
   window.addEventListener('pointermove', event => {
     if (heldPointer?.id === event.pointerId && event.buttons === 0) releasePet(event);
   }, true);
-  byId('pet-open').addEventListener('click', () => { void bridge.open(); });
   let lastPose = -1;
   const showPose = pose => {
     if (!pose || pose.serial <= lastPose) return;
@@ -165,8 +161,11 @@ if (view === 'pet') {
   void bridge.bubbleAnchor().then(placeCard);
   bridge.onState(showText);
   void bridge.state().then(showText);
-} else {
-  document.body.classList.add('transparent');
+} else if (view === 'voice') {
+  window.createPetVoice({ bridge, button: byId('hold-to-talk'), prompt: byId('prompt'), status: byId('voice-status'), controls: false });
+
+} else if (view === 'settings') {
+  document.body.classList.add('settings-window');
   byId('panel-view').hidden = false;
   mountFigure(byId('avatar'));
   mountFigure(byId('hero'));
@@ -178,7 +177,7 @@ if (view === 'pet') {
   const urlField = byId('url');
   const tokenField = byId('token');
   const status = byId('settings-status');
-  const voice = window.createPetVoice({ bridge, button: byId('hold-to-talk'), prompt, status: byId('voice-status') });
+  const voice = window.createPetVoice({ bridge, button: byId('hold-to-talk'), prompt, status: byId('voice-status'), background: false });
   const eventTime = new Intl.DateTimeFormat('zh-CN', { timeStyle: 'medium', hourCycle: 'h23' });
   const rows = new Map();
   let latest;
@@ -198,12 +197,13 @@ if (view === 'pet') {
     return () => { if (following) messageScroll.scrollTop = messageScroll.scrollHeight; };
   }
 
-  function selectTab(name) {
+  function selectTab(name, report = true) {
     for (const tab of tabs) {
       const selected = tab.dataset.tab === name;
       tab.setAttribute('aria-selected', String(selected));
       byId(tab.dataset.tab).hidden = !selected;
     }
+    if (report) void bridge.settingsTab(name);
     if (name === 'chat') {
       messageScroll.scrollTop = messageScroll.scrollHeight;
       prompt.focus();
@@ -223,6 +223,7 @@ if (view === 'pet') {
   function send(text) {
     if (capturing || (!text.trim() && byId('attachment').hidden)) return;
     void bridge.send(text);
+    voice?.forgetDraft();
     clearAttachment();
     prompt.value = '';
     prompt.focus();
@@ -331,7 +332,9 @@ if (view === 'pet') {
         }));
       }
       const canRate = message.status === 'done' && Boolean(message.traceId && message.sessionId && message.text);
-      if (canRate && row.feedback.childElementCount === 0) {
+      const canTrace = state.connection.connected && message.role === 'assistant' && message.status !== 'running' &&
+        /^t_[0-9a-f]{16}$/.test(message.traceId ?? '');
+      if ((canRate || canTrace) && row.feedback.childElementCount === 0) {
         const notice = document.createElement('small');
         notice.setAttribute('role', 'status');
         const buttons = [1, -1].map(rating => {
@@ -354,12 +357,15 @@ if (view === 'pet') {
         traceLink.title = '查看详情需要管理员权限';
         traceLink.addEventListener('click', () => { void bridge.openTrace(message.id); });
         row.traceLink = traceLink;
+        row.ratingButtons = buttons;
         row.feedback.append(...buttons, traceLink, notice);
       }
-      if (canRate) {
-        row.traceLink.hidden = message.rating !== -1;
-        row.feedback.children[0].setAttribute('aria-pressed', String(message.rating === 1));
-        row.feedback.children[1].setAttribute('aria-pressed', String(message.rating === -1));
+      if (row.traceLink) {
+        row.traceLink.hidden = !canTrace;
+        row.ratingButtons.forEach((button, index) => {
+          button.hidden = !canRate;
+          button.setAttribute('aria-pressed', String(message.rating === (index === 0 ? 1 : -1)));
+        });
       }
     }
     if (nearBottom) messageScroll.scrollTop = messageScroll.scrollHeight;
@@ -370,6 +376,7 @@ if (view === 'pet') {
     const connection = state.connection;
     byId('connection').textContent = connection.connected ? 'YHagent 服务' : '本地演示';
     byId('connection').classList.toggle('configured', connection.connected);
+    byId('trace-overview').disabled = !connection.connected;
     byId('capture').hidden = !connection.connected;
     if (connection.url !== previousConnection) {
       if (previousConnection !== undefined) {
@@ -400,9 +407,15 @@ if (view === 'pet') {
     byId('voice-bind-reset').disabled = !state.voiceHotkey.supported;
     byId('voice-hotkey-status').textContent = state.voiceHotkey.error || (gaming ? '游戏免打扰期间暂停。' :
       `按住 ${state.voiceHotkey.label} 说话，松开后识别并发送。`);
-    voice.setAvailable(state.speech.asr && !gaming);
+    voice?.setAvailable(state.speech.asr && !gaming);
     byId('speech-model-status').textContent = state.speech.asr && state.speech.tts ? '已就绪，音频在本机处理。' :
       '缺少离线语音模型。源码运行时可执行 npm run models 安装。';
+    const liveReplyState = gaming ? '游戏免打扰已开启，只收弹幕，不回应。'
+      : !liveReply ? '自动回应未开启，只收弹幕。'
+      : !state.connection.connected ? '还未连接 YHagent 服务，只收弹幕。'
+      : !narration || !state.speech.tts ? '自动回应已开启，出文字但不播音。要听语音，请在设置开启语音朗读并确认模型已就绪。'
+      : '自动回应和语音已开启。小小轩会等待一小段时间，挑选值得回复的弹幕。';
+    byId('live-reply-status').textContent = liveReplyState;
     renderLive(state.live);
     renderMessages(state);
     const eventKey = JSON.stringify(state.events);
@@ -422,12 +435,35 @@ if (view === 'pet') {
     }
   }
 
-  function renderLive(live) {
-    const connected = ['connecting', 'live', 'reconnecting'].includes(live.phase);
-    byId('live-status').textContent = live.message;
-    byId('live-connect').disabled = connected;
-    byId('live-resume').hidden = !live.saved || connected;
+  const liveMode = byId('live-mode');
+  const liveWindows = byId('live-window-list');
+  const liveCanvas = byId('live-window-canvas');
+  let liveImage;
+  let liveRegion;
+  let liveDrag;
+  let livePreviewRequest = 0;
+  let liveBusy = false;
+  let liveOcrBusy = false;
+
+  function liveControls(live = latest?.live) {
+    const mode = liveMode.value;
+    const connected = ['connecting', 'live', 'reconnecting'].includes(live?.phase);
+    for (const choice of ['official', 'web', 'window']) byId(`live-${choice}-fields`).hidden = mode !== choice;
+    liveMode.disabled = liveBusy;
+    byId('live-connect').textContent = connected && live?.mode !== mode ? '切换到这个来源' : '连接弹幕';
+    byId('live-connect').disabled = liveBusy || (connected && live?.mode === mode) || (mode === 'window' && !liveRegion);
+    byId('live-resume').hidden = mode !== 'official' || !live?.saved || (connected && live?.mode === 'official');
+    byId('live-resume').disabled = liveBusy;
     byId('live-disconnect').hidden = !connected;
+    byId('live-disconnect').disabled = liveBusy;
+    byId('live-window-preview').disabled = !liveWindows.value;
+    byId('live-window-test').disabled = !liveRegion || liveOcrBusy;
+  }
+
+  function renderLive(live) {
+    byId('live-status').textContent = live.received ? `${live.phase === 'live' ? live.message.replace(/，等待新弹幕。$/, '。') : live.message} 已收到 ${live.received} 条弹幕。` : live.message;
+    liveMode.querySelector('[value="window"]').disabled = !live.windowSupported;
+    liveControls(live);
     if (lastAppId !== live.appId) {
       lastAppId = live.appId;
       byId('live-app-id').value = live.appId;
@@ -462,6 +498,75 @@ if (view === 'pet') {
       return result.ok;
     } catch { note.textContent = '操作失败，请重试。'; return false; }
   }
+
+  async function changeLiveSource(action) {
+    if (liveBusy) return false;
+    liveBusy = true;
+    liveControls();
+    try { return await liveAction(action, true); }
+    finally { liveBusy = false; liveControls(); }
+  }
+
+  function drawLivePreview() {
+    if (!liveImage) return;
+    const ctx = liveCanvas.getContext('2d');
+    const { width, height } = liveCanvas;
+    ctx.drawImage(liveImage, 0, 0, width, height);
+    if (liveRegion) {
+      const { x, y, width: w, height: h } = liveRegion;
+      ctx.fillStyle = 'rgba(49, 197, 197, .22)';
+      ctx.strokeStyle = '#62e6e6';
+      ctx.lineWidth = 2;
+      ctx.fillRect(x * width, y * height, w * width, h * height);
+      ctx.strokeRect(x * width, y * height, w * width, h * height);
+    }
+  }
+
+  function resetLivePreview() {
+    livePreviewRequest++;
+    liveImage = liveRegion = liveDrag = undefined;
+    liveCanvas.hidden = true;
+    byId('live-window-result').hidden = true;
+    liveControls();
+  }
+
+  function cropPoint(event) {
+    const bounds = liveCanvas.getBoundingClientRect();
+    const fraction = (value, size) => Math.min(1, Math.max(0, value / size));
+    return { x: fraction(event.clientX - bounds.left, bounds.width), y: fraction(event.clientY - bounds.top, bounds.height) };
+  }
+
+  function updateLiveCrop(event) {
+    if (!liveDrag || event.pointerId !== liveDrag.id) return;
+    const finish = cropPoint(event);
+    liveRegion = { x: Math.min(liveDrag.x, finish.x), y: Math.min(liveDrag.y, finish.y),
+      width: Math.abs(liveDrag.x - finish.x), height: Math.abs(liveDrag.y - finish.y) };
+    drawLivePreview();
+  }
+
+  liveCanvas.addEventListener('pointerdown', event => {
+    if (!liveImage || event.button !== 0) return;
+    livePreviewRequest++;
+    liveCanvas.setPointerCapture(event.pointerId);
+    liveDrag = { ...cropPoint(event), id: event.pointerId };
+    liveRegion = undefined;
+    byId('live-window-result').hidden = true;
+    drawLivePreview();
+    liveControls();
+  });
+  liveCanvas.addEventListener('pointermove', updateLiveCrop);
+  liveCanvas.addEventListener('pointerup', event => {
+    updateLiveCrop(event);
+    liveDrag = undefined;
+    if (liveRegion && (liveRegion.width < .02 || liveRegion.height < .02)) liveRegion = undefined;
+    drawLivePreview();
+    liveControls();
+  });
+  liveCanvas.addEventListener('pointercancel', () => {
+    liveDrag = liveRegion = undefined;
+    drawLivePreview();
+    liveControls();
+  });
 
   function receive(state) {
     latest = state;
@@ -499,6 +604,9 @@ if (view === 'pet') {
   }
 
   for (const tab of tabs) tab.addEventListener('click', () => selectTab(tab.dataset.tab));
+  const showSettingsTab = name => selectTab(tabs.some(tab => tab.dataset.tab === name) ? name : 'settings', false);
+  bridge.onSettingsTab(showSettingsTab);
+  showSettingsTab(new URL(location.href).searchParams.get('tab'));
   const memoryList = byId('memory-list');
   const memoryStatus = byId('memory-status');
   const memoryForm = byId('memory-form');
@@ -589,7 +697,6 @@ if (view === 'pet') {
     } catch { note.textContent = '无法读取配装报价，请稍后重试。'; }
     finally { button.disabled = false; }
   });
-  byId('hide-panel').addEventListener('click', () => { void bridge.close(); });
   byId('stop').addEventListener('click', () => { void bridge.cancel(); });
   byId('capture').addEventListener('click', async () => {
     if (capturing) return;
@@ -677,6 +784,7 @@ if (view === 'pet') {
       status.textContent = result.ok ? `连接可用 · ${result.model}` : result.message;
     } finally { button.disabled = false; }
   });
+  byId('trace-overview').addEventListener('click', () => { void bridge.openTrace(); });
   for (const [id, field] of [
     ['pref-gaming', 'gaming'], ['pref-narration', 'narration'], ['pref-live-reply', 'liveReply'],
     ['pref-voice-hotkey', 'voiceHotkey'], ['pref-screen-read', 'screenRead'], ['pref-patrol', 'patrol'],
@@ -712,14 +820,72 @@ if (view === 'pet') {
   });
   byId('live-form').addEventListener('submit', async event => {
     event.preventDefault();
-    const fields = { appId: byId('live-app-id').value, key: byId('live-key').value,
-      secret: byId('live-secret').value, code: byId('live-code').value };
-    if (await liveAction(() => bridge.liveStart(fields), true)) {
+    const mode = liveMode.value;
+    const fields = mode === 'web' ? { mode, room: byId('live-room').value } :
+      mode === 'window' ? { mode, windowId: liveWindows.value, region: liveRegion } :
+      { mode, appId: byId('live-app-id').value, key: byId('live-key').value,
+        secret: byId('live-secret').value, code: byId('live-code').value };
+    if (await changeLiveSource(() => bridge.liveStart(fields)) && mode === 'official') {
       for (const id of ['live-key', 'live-secret', 'live-code']) byId(id).value = '';
     }
   });
-  byId('live-resume').addEventListener('click', () => { void liveAction(() => bridge.liveStart(), true); });
-  byId('live-disconnect').addEventListener('click', () => { void liveAction(() => bridge.liveStop(), true); });
+  liveMode.addEventListener('change', () => { byId('live-note').textContent = ''; liveControls(); });
+  byId('live-web-login').addEventListener('click', () => { void liveAction(() => bridge.liveWebLogin(), true); });
+  liveWindows.addEventListener('change', resetLivePreview);
+  byId('live-window-refresh').addEventListener('click', async () => {
+    const note = byId('live-note');
+    const previous = liveWindows.value;
+    try {
+      const windows = await bridge.liveWindows();
+      liveWindows.replaceChildren(new Option(windows.length ? '选择直播软件窗口' : '没有可读取的窗口', ''),
+        ...windows.map(({ name, id }) => new Option(name, id)));
+      if (windows.some(({ id }) => id === previous)) liveWindows.value = previous;
+      if (previous !== liveWindows.value) resetLivePreview();
+      note.textContent = windows.length ? '选中直播窗口后点「预览并框选」。' : '请先打开直播姬或其他直播软件。';
+      liveControls();
+    } catch (error) { note.textContent = error.message || '读取窗口列表失败。'; }
+  });
+  byId('live-window-preview').addEventListener('click', async () => {
+    resetLivePreview();
+    const request = livePreviewRequest;
+    const note = byId('live-note');
+    note.textContent = '正在抓取预览…';
+    try {
+      const image = new Image();
+      image.src = await bridge.liveWindowPreview(liveWindows.value);
+      await image.decode();
+      if (request !== livePreviewRequest) return;
+      liveImage = image;
+      liveCanvas.width = Math.min(image.naturalWidth, 520);
+      liveCanvas.height = Math.max(1, Math.round(image.naturalHeight * liveCanvas.width / image.naturalWidth));
+      liveCanvas.hidden = false;
+      drawLivePreview();
+      note.textContent = '在预览上拖动，框选弹幕文字区域。';
+    } catch (error) {
+      if (request === livePreviewRequest) note.textContent = error.message || '预览失败。';
+    }
+  });
+  byId('live-window-test').addEventListener('click', async () => {
+    if (!liveRegion || liveOcrBusy) return;
+    liveOcrBusy = true;
+    liveControls();
+    const check = byId('live-window-result');
+    const request = livePreviewRequest;
+    check.hidden = false;
+    check.textContent = '正在本地识别…';
+    try {
+      const result = await bridge.liveWindowOcr({ windowId: liveWindows.value, region: liveRegion });
+      if (request !== livePreviewRequest) return;
+      if (!result.ok) { check.textContent = result.message; return; }
+      const rows = result.comments.map(row => `${row.name}：${row.text}`);
+      check.textContent = `${rows.length ? `识别到 ${rows.length} 条候选弹幕` : '没有识别到带昵称的弹幕'}（${result.language || '系统 OCR'}）\n` +
+        (rows.join('\n') || result.lines.join('\n') || '请确认框内有文字，或重新框选。');
+    } catch (error) {
+      if (request === livePreviewRequest) check.textContent = error.message || '识别失败。';
+    } finally { liveOcrBusy = false; liveControls(); }
+  });
+  byId('live-resume').addEventListener('click', () => { void changeLiveSource(() => bridge.liveStart({ mode: 'official', saved: true })); });
+  byId('live-disconnect').addEventListener('click', () => { void changeLiveSource(() => bridge.liveStop()); });
   byId('overlay-start').addEventListener('click', () => { void liveAction(() => bridge.overlayStart(), true); });
   byId('overlay-stop').addEventListener('click', () => { void liveAction(() => bridge.overlayStop(), true); });
   byId('overlay-copy').addEventListener('click', async () => {
@@ -727,7 +893,7 @@ if (view === 'pet') {
     byId('live-note').textContent = '已复制，可粘贴到 OBS 浏览器源。';
   });
   document.addEventListener('keydown', event => {
-    if (event.key === 'Escape') void bridge.close();
+    if (event.key === 'Escape' && !event.defaultPrevented) void bridge.closeSettings();
   });
   bridge.onState(receive);
   void bridge.state().then(receive);

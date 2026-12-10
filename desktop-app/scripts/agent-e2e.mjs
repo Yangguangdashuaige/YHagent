@@ -41,12 +41,13 @@ const publish = ({ messages, active }) => {
   }
 };
 let runtime = new PetRuntime(connect(), publish, {}, {
+  liveWindowMs: 1,
   motion: () => { motionCount++; return { ok: true, message: '已接受动作' }; },
   readScreen: () => { screenCount++; return 'data:image/png;base64,iVBORw0KGgo='; },
 });
 const run = (action, source = 'user') => new Promise(resolve => {
   finish = resolve;
-  if (source === 'live') runtime.observeLive({ name: '甲', text: action });
+  if (source === 'live') action.forEach(event => runtime.observeLive(event));
   else if (typeof action === 'function') action();
   else runtime.submit(action);
 });
@@ -64,13 +65,23 @@ assert.equal(screen.status, 'done', screen.error);
 assert.equal(screen.text, '收到了授权截图。');
 assert.equal(screenCount, 1);
 
-runtime = new PetRuntime(connect(), publish, runtime.archive());
+runtime = new PetRuntime(connect(), publish, runtime.archive(), { liveWindowMs: 1 });
 const followUp = await run('再多少钱');
 assert.equal(followUp.status, 'done', followUp.error);
 assert.match(followUp.text, /42000/);
 assert.equal(followUp.sessionId, first.sessionId);
 
-assert.equal((await run('直播问候', 'live')).text, '晚上好。');
+const gameLive = await run([
+  { name: '甲', text: '夜视仪怎么开？' },
+  { name: '乙', text: '预算 5 万有什么建议？' },
+  { name: '刷屏', text: '666' },
+], 'live');
+assert.equal(gameLive.text, '夜视仪装好后按 N。预算五万就先保够入场门槛。', gameLive.error);
+runtime.stopLive();
+const casualLive = await run(['别忘了带装备', '你在干啥', '小小轩你好矮'].map(text => ({
+  name: '晚上总是吃不饱', text,
+})), 'live');
+assert.equal(casualLive.text, '装备记得带哈，我就在这儿陪着。至于矮嘛，正好不挡你屏幕。', casualLive.error);
 assert.equal(motionCount, 1);
 assert.equal(screenCount, 1);
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -44,6 +45,43 @@ func (m regressionModel) ChatStream(ctx context.Context, history []chat.ChatComp
 	}
 	if current.IsChatCompletionRequestUserMessage() {
 		text := current.ChatCompletionRequestUserMessage.Content.String
+		if _, batch, ok := strings.Cut(text, desktopLiveDelimiter); ok {
+			if available("pet_read_screen") || available("pet_act") || available("pet_move_to") {
+				return errors.New("直播获得了桌宠操作权限")
+			}
+			var selected []struct{ Name, Text string }
+			if err := json.Unmarshal([]byte(batch), &selected); err != nil ||
+				!strings.Contains(state, "不主动念出昵称或 ID") ||
+				strings.Contains(state, "先给能马上用的结论") {
+				return errors.New("直播弹幕未按预期聚合或过滤")
+			}
+			if strings.Contains(batch, "别忘了带装备") {
+				if len(tools) != 0 || len(selected) != 3 || !strings.Contains(batch, "你在干啥") ||
+					!strings.Contains(batch, "小小轩你好矮") {
+					return errors.New("陪聊应收到原话且不启用工具")
+				}
+				for _, row := range selected {
+					if row.Name != "晚上总是吃不饱" {
+						return errors.New("模型没有收到弹幕对应的昵称")
+					}
+				}
+				chunk("装备记得带哈，我就在这儿陪着。至于矮嘛，正好不挡你屏幕。")
+				return nil
+			}
+			names := make([]string, 0, len(tools))
+			gameToolsOnly := true
+			for _, tool := range tools {
+				name := tool.Function.Name
+				names = append(names, name)
+				gameToolsOnly = gameToolsOnly && (strings.HasPrefix(name, "delta_") || name == "search_knowledge")
+			}
+			if len(selected) != 2 || !strings.Contains(batch, "夜视仪怎么开") ||
+				!strings.Contains(strings.ReplaceAll(batch, " ", ""), "预算5万") ||
+				!gameToolsOnly || !available("search_knowledge") || !available("delta_ready_compare") {
+				return fmt.Errorf("明确游戏问题应只开放相关的游戏查询工具: %q, tools %v", batch, names)
+			}
+			return calls([]chat.ChatCompletionMessageToolCall{call("search_knowledge", `{"query":"夜视仪怎么启用"}`)})
+		}
 		switch text {
 		case "查价格和攻略，再敬个礼":
 			if !available("pet_act") {
@@ -68,12 +106,6 @@ func (m regressionModel) ChatStream(ctx context.Context, history []chat.ChatComp
 			<-ctx.Done()
 			close(m.cancelled)
 			return ctx.Err()
-		case "直播问候", "观众「甲」在直播间说：直播问候":
-			if available("pet_read_screen") || available("pet_act") || available("pet_move_to") {
-				return errors.New("直播获得了桌宠操作权限")
-			}
-			chunk("晚上好。")
-			return nil
 		case "你有什么建议":
 			return calls([]chat.ChatCompletionMessageToolCall{call("ask_user", `{"question":"你更重视什么？","options":[{"label":"预算"},{"label":"手感"}]}`)})
 		case "预算":
@@ -87,6 +119,11 @@ func (m regressionModel) ChatStream(ctx context.Context, history []chat.ChatComp
 			chunk("收到了授权截图。")
 			return nil
 		}
+	}
+	if current.IsChatCompletionRequestToolMessage() && strings.Contains(state, "有人明确问了游戏信息") &&
+		strings.Contains(state, "快捷键 N") {
+		chunk("夜视仪装好后按 N。预算五万就先保够入场门槛。")
+		return nil
 	}
 	if strings.Contains(state, "已接受动作") && strings.Contains(state, "42000") && strings.Contains(state, "快捷键 N") {
 		thought("核实价格和攻略")
